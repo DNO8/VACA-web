@@ -1,5 +1,5 @@
 import { StrKey } from '@stellar/stellar-sdk';
-import { D1_B, matchesBCommand, profileBase, type D1Profile } from './profile';
+import { D1_B, assertProfileConfig, matchesBCommand, profileBase, type D1Profile } from './profile';
 import { receiptAccount, receiptId } from './receipt-context';
 import { parseRefundReceipt, type RefundReceiptContext } from './refund-receipt';
 
@@ -13,11 +13,15 @@ const REQUEST_LIMIT = 8192;
 const RESPONSE_LIMIT = 65536;
 const TIMEOUT_MS = 10_000;
 
-function json(body: unknown, status: number): Response {
-  return new Response(JSON.stringify(body), {
+function jsonResponse(body: BodyInit, status: number): Response {
+  return new Response(body, {
     status,
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
   });
+}
+
+function json(body: unknown, status: number): Response {
+  return jsonResponse(JSON.stringify(body), status);
 }
 
 function error(code: string, status: number): Response {
@@ -120,6 +124,17 @@ function refundContext(value: Record<string, unknown>, route: typeof refundRoute
   } catch { return null; }
 }
 
+function matchesManualDonorScope(value: Record<string, unknown>, namespace: string): boolean {
+  const { network, pool } = value;
+  if (network !== 'TESTNET' || value.namespace !== namespace ||
+      typeof pool !== 'string' || !StrKey.isValidEd25519PublicKey(pool)) return false;
+  try {
+    // The proxy has no configured manual pool; custody binds the actual pool and authenticates the proof.
+    assertProfileConfig('A', { network, namespace, pool_public_key: pool, donation_ttl_seconds: 300 });
+    return true;
+  } catch { return false; }
+}
+
 export async function proxyD1(
   request: Request,
   action: string,
@@ -128,12 +143,15 @@ export async function proxyD1(
   const profile = dependencies.profile === undefined ? 'A' : dependencies.profile;
   let base: string;
   try { base = profileBase(profile); } catch { return error('configuration_error', 503); }
+  const donorStatus = action === 'donor-payment-status';
   const refundRoute = refundRoutes.find(route => route.path === action);
-  if (!refundRoute && !['config', 'prepare', 'issue', 'reconcile'].includes(action)) return error('unsupported_action', 404);
+  if (!donorStatus && !refundRoute && !['config', 'prepare', 'issue', 'reconcile'].includes(action)) return error('unsupported_action', 404);
   const method = action === 'config' ? 'GET' : 'POST';
   if (request.method !== method) return error('method_not_allowed', 405);
-  const url = new URL(request.url);
-  if (url.pathname !== `${base}/${action}` || url.search || url.hash || request.url.includes('?') || request.url.includes('#')) {
+  // NextRequest.url normalizes away a bare `?`. Read the underlying Fetch URL for this action only.
+  const requestUrl: string = donorStatus ? Reflect.get(Request.prototype, 'url', request) : request.url;
+  const url = new URL(requestUrl);
+  if (url.pathname !== `${base}/${action}` || url.search || url.hash || requestUrl.includes('?') || requestUrl.includes('#')) {
     return error('invalid_path', 400);
   }
   const settings = configuration(profile === 'B' ? { ...dependencies.env, D1_CUSTODY_NAMESPACE: D1_B.namespace } : dependencies.env);
@@ -148,6 +166,7 @@ export async function proxyD1(
       const value = parseJson(body);
       if (!object(value)) return error('invalid_json', 400);
       if (profile === 'B' && !matchesBCommand(value, action)) return error('invalid_request', 400);
+      if (donorStatus && profile === 'A' && !matchesManualDonorScope(value, settings.namespace)) return error('invalid_request', 400);
       if (refundRoute) {
         expectedRefund = refundContext(value, refundRoute, settings.namespace);
         if (!expectedRefund) return error('invalid_request', 400);
@@ -186,7 +205,10 @@ export async function proxyD1(
         void upstream.body?.cancel().catch(() => {});
         return error('invalid_upstream_response', 502);
       }
-      const value = parseJson(await readBounded(upstream.body, RESPONSE_LIMIT, controller.signal));
+      const bytes = await readBounded(upstream.body, RESPONSE_LIMIT, controller.signal);
+      const value = parseJson(bytes);
+      // Leave donor DTO validation to the caller, without normalizing the upstream JSON.
+      if (donorStatus) return jsonResponse(bytes as BodyInit, upstream.status);
       const refundConflict = refundRoute && ['refund', 'refund_remainder'].includes(refundRoute.action) && upstream.status === 409 &&
         !(object(value) && Object.prototype.hasOwnProperty.call(value, 'error'));
       if (refundRoute && (upstream.ok || refundConflict)) {
