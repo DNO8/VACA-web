@@ -15,6 +15,8 @@ One signed JSON POST goes to `/api/d1/donor-payment-status` (A/manual) or
 `/api/d1/video-auto/donor-payment-status` (B/video-auto). There are no credentials, redirects,
 cache, retries or automatic proof renewals. The default and maximum fetch-plus-body budget is
 5 seconds, and the JSON response is limited to 65,536 bytes and decoded as strict UTF-8.
+A monotonic deadline is checked at fetch/body completion and before returning a result, so a
+delayed timer cannot admit an overdue response. The timer still interrupts stalled I/O.
 
 | Result | Meaning |
 |---|---|

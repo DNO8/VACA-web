@@ -74,7 +74,7 @@ function unavailable(status: number, body: unknown): DonorStatusLookupResult {
   return { status: STATUS.UNAVAILABLE };
 }
 
-async function postStatus(path: string, body: string, fetcher: typeof fetch, signal: AbortSignal) {
+async function postStatus(path: string, body: string, fetcher: typeof fetch, signal: AbortSignal, assertBudget: () => void) {
   let stream: ReadableStream<Uint8Array> | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let cancelled = false;
@@ -85,10 +85,12 @@ async function postStatus(path: string, body: string, fetcher: typeof fetch, sig
   };
   signal.addEventListener('abort', cancel, { once: true });
   try {
+    assertBudget();
     const response = await fetcher(path, { method: 'POST', body, signal,
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' });
     stream = response.body;
+    assertBudget();
     if (signal.aborted || response.redirected || !stream ||
       response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') failure();
     reader = stream.getReader();
@@ -96,7 +98,7 @@ async function postStatus(path: string, body: string, fetcher: typeof fetch, sig
     let size = 0, text = '';
     while (true) {
       const chunk = await reader.read();
-      if (signal.aborted) failure();
+      assertBudget();
       if (chunk.done) break;
       size += chunk.value.byteLength;
       if (size > maximumBytes) failure();
@@ -136,12 +138,21 @@ export async function lookupDonorPaymentStatus({ config, evidence, profile, sign
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, Math.min(maximumBudgetMs, timeoutMs));
+    const budgetMs = Math.min(maximumBudgetMs, timeoutMs);
+    const deadline = performance.now() + budgetMs;
+    const assertBudget = () => {
+      if (performance.now() >= deadline) controller.abort();
+      if (controller.signal.aborted) failure();
+    };
+    const timer = setTimeout(abort, budgetMs);
     try {
-      const response = await untilAbort(controller.signal, () => postStatus(path, JSON.stringify(proof), fetcher, controller.signal));
+      const response = await untilAbort(controller.signal, () => postStatus(path, JSON.stringify(proof), fetcher, controller.signal, assertBudget));
       if (signal.aborted) return { status: STATUS.CANCELLED };
-      if (controller.signal.aborted) return { status: STATUS.UNAVAILABLE };
-      return response.status === 200 ? { status: STATUS.AVAILABLE, snapshot: parse(response.body) } : unavailable(response.status, response.body);
+      assertBudget();
+      const result: DonorStatusLookupResult = response.status === 200
+        ? { status: STATUS.AVAILABLE, snapshot: parse(response.body) } : unavailable(response.status, response.body);
+      assertBudget();
+      return result;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);

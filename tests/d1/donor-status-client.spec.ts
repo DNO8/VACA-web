@@ -245,6 +245,45 @@ for (const phase of ['fetch', 'stream'] as const) for (const abort of [true, fal
   });
 }
 
+for (const phase of ['fetch', 'body'] as const) test(`monotonic deadline rejects ready ${phase} completions before a timer task runs`, async () => {
+  const saved = Object.getOwnPropertyDescriptor(performance, 'now');
+  let elapsed = 0;
+  Object.defineProperty(performance, 'now', { configurable: true, value: () => elapsed });
+  try {
+    for (const duration of [49, 50, 51]) {
+      elapsed = 0;
+      const f = fixture();
+      let reads = 0, cancellations = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          reads++;
+          if (phase === 'body') elapsed = duration;
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(f.snapshot)));
+          controller.close();
+        },
+        cancel() { cancellations++; },
+      }, { highWaterMark: 0 });
+      // Ready promises drain as microtasks; elapsed time advances without dispatching the timer.
+      const result = await f.call({ timeoutMs: 50, fetcher: async () => {
+        if (phase === 'fetch') elapsed = duration;
+        return new Response(stream, { headers: { 'Content-Type': 'application/json' } });
+      } });
+      const expired = duration >= 50;
+      expect(result).toEqual(expired ? noResult : { status: 'available', snapshot: f.snapshot });
+      expect(f.observations.messages).toEqual([f.canonical]);
+      expect(f.observations.requests).toHaveLength(1);
+      expect(f.observations.requests[0].init?.signal?.aborted).toBe(expired);
+      expect(f.controller.signal.aborted).toBe(false);
+      expect(reads).toBe(expired && phase === 'fetch' ? 0 : 1);
+      expect(cancellations).toBe(expired && phase === 'fetch' ? 1 : 0);
+      f.unchanged();
+    }
+  } finally {
+    if (saved) Object.defineProperty(performance, 'now', saved);
+    else Reflect.deleteProperty(performance, 'now');
+  }
+});
+
 test('rejected transport and interrupted body are unavailable without retry', async () => {
   const fetchers: typeof fetch[] = [async () => { throw new Error('network'); }, async () => new Response(new ReadableStream({
     start(controller) { controller.enqueue(new TextEncoder().encode('{')); },
