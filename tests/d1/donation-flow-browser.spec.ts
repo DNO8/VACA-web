@@ -15,7 +15,9 @@ import React from 'react';
 export const donor = 'synthetic-donor';
 export const config = { network: 'TESTNET', pool_public_key: 'synthetic-pool', namespace: 'synthetic-namespace', donation_ttl_seconds: 300 };
 export const probe = { calls: { prepare: 0, sign: 0, send: 0, check: 0, wallet: 0, vote: 0 },
-  hold: '', pending: 0, completed: 0, disposed: [], voteResults: [], configProfiles: [], release() {}, render() {}, unmount() {} };
+  hold: '', pending: 0, completed: 0, disposed: [], voteResults: [], configProfiles: [],
+  statusCalls: [], statusMode: 'available', cached: false, mutations: 0, recoveries: 0, layouts: [],
+  release() {}, render() {}, renderPanel() {}, renderSection() {}, unmount() {} };
 const sessions = new Map();
 async function gate(action) {
   if (probe.hold === action) {
@@ -33,37 +35,63 @@ export const openDonationJournal = async () => ({ close() {} });
 export function donationRecovery(session, evidence = null) {
   return { session, evidence, repeatBlocked: true, deadline: evidence ? '2027-01-15T08:05:00Z' : null };
 }
-export function createDonationFlow({ incidentId, config }) {
-  const scope = JSON.stringify([config.namespace, incidentId]);
+function evidenceFor(session) {
+  const { intent, transactionHash } = session.snapshot;
+  return { config: intent.config, request_id: intent.request_id, incident_id: intent.incident_id,
+    payment: { transaction_hash: transactionHash, operation_id: '9223372036854775807', donor: intent.donor,
+      pool: intent.config.pool_public_key, asset: intent.asset, amount: intent.amount, confirmedAt: 1800000000 },
+    ledger: { sequence: 1, hash: 'e'.repeat(64), closed_at: '2027-01-15T08:00:00Z' } };
+}
+export async function lookupDonorPaymentStatus({ config, evidence, profile, signal }) {
+  const record = { profile, operationId: evidence.payment.operation_id, transactionHash: evidence.payment.transaction_hash,
+    donor: evidence.payment.donor, aborted: signal.aborted };
+  probe.statusCalls.push(record);
+  signal.addEventListener('abort', () => { record.aborted = true; }, { once: true });
+  await gate('status'); // Deliberately ignore abort here: production panel must discard late ports.
+  if (probe.statusMode === 'unavailable') return { status: 'unavailable', code: 'donor_payment_unavailable' };
+  return { status: 'available', snapshot: { version: 1, network: 'TESTNET', namespace: config.namespace, pool: config.pool_public_key,
+    payment: { transactionHash: evidence.payment.transaction_hash, operationId: evidence.payment.operation_id,
+      donor: evidence.payment.donor, asset: evidence.payment.asset, grossAmount: evidence.payment.amount,
+      confirmedAt: evidence.payment.confirmedAt, deadline: '2027-01-15T08:05:00Z' },
+    allocations: [{ requestId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', beneficiary: 'render-only-beneficiary',
+      amount: evidence.payment.amount, issuance: { state: 'succeeded_observed', transactionHash: 'b'.repeat(64), claimableBalanceId: '00000000' + 'c'.repeat(64) } }],
+    snapshot: { kind: 'stored_allocations', readAt: 1800000010, completeness: 'all_stored_allocations' } } };
+}
+export function createDonationFlow({ incidentId, config, donor: currentDonor }) {
+  const scope = JSON.stringify([config.namespace, currentDonor, incidentId]);
   return {
     dispose() { probe.disposed.push(incidentId); },
-    async recover() { return sessions.has(scope) ? donationRecovery(sessions.get(scope)) : null; },
+    async recover() {
+      probe.recoveries++;
+      return sessions.has(scope) ? donationRecovery(sessions.get(scope), probe.cached ? evidenceFor(sessions.get(scope)) : null) : null;
+    },
     async prepare(amount) {
-      probe.calls.prepare++; await gate('prepare');
+      probe.calls.prepare++; await gate('prepare'); probe.mutations++;
       const session = { state: 'intent', scope: incidentId, requestId: 'render-only-id', snapshot: {
-        intent: { config, donor, incident_id: incidentId, request_id: 'render-only-id', asset: { type: 'native' }, amount },
+        intent: { config, donor: currentDonor, incident_id: incidentId, request_id: 'render-only-id', asset: { type: 'native' }, amount },
         transactionHash: 'a'.repeat(64), unsignedXdr: 'render-only-unsigned' } };
       sessions.set(scope, session); probe.completed++; return donationRecovery(session);
     },
     async sign(session) {
-      probe.calls.sign++; await gate('sign');
+      probe.calls.sign++; await gate('sign'); probe.mutations++;
       const signed = { ...session, state: 'signed', snapshot: { ...session.snapshot, signedTxXdr: 'render-only-signed' } };
       sessions.set(scope, signed); return signed;
     },
     async send(session) {
-      probe.calls.send++; await gate('send');
+      probe.calls.send++; await gate('send'); probe.mutations++;
       sessions.set(scope, { ...session, state: 'submission_claimed' });
       return { state: 'unknown', transactionHash: session.snapshot.transactionHash };
     },
-    async check() {
+    async check(session) {
       probe.calls.check++; await gate('check');
-      return { state: 'observed', evidence: { payment: { confirmedAt: 1800000000 } } };
+      return { state: 'observed', evidence: evidenceFor(session) };
     }
   };
 }
 export const isConnected = async () => ({ isConnected: true });
 export const requestAccess = async () => { probe.calls.wallet++; return { address: donor }; };
 export const signTransaction = async () => { throw Error('No real wallet port is allowed'); };
+export const signMessage = async () => { throw Error('No real wallet message port is allowed'); };
 export const getBalance = async () => '10.00';
 export const getVoteCooldown = async () => 0;
 export class VoteError extends Error {}
@@ -88,19 +116,32 @@ base.beforeAll(async () => {
       module.exports = source => ts.transpileModule(source, { compilerOptions: {
         target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX
       } }).outputText;`);
-    writeFileSync(entry, `import React from 'react';
+    writeFileSync(entry, `import React, { useLayoutEffect } from 'react';
       import { createRoot } from 'react-dom/client';
       import Aside from ${JSON.stringify(join(root, 'src/components/VaquitaAside.tsx'))};
+      import DonationPanel from ${JSON.stringify(join(root, 'src/components/D1DonationPanel.tsx'))};
+      import DonationSection from ${JSON.stringify(join(root, 'src/components/D1DonationSection.tsx'))};
       import { probe } from './ports';
       const root = createRoot(document.getElementById('root'));
       window.donorProbe = probe;
       probe.render = incidentId => root.render(<Aside incident={{ id: incidentId, category: 'sos', donationStatus: 'community', votes: 3 }}
         regionName="Synthetic region" supabaseUrl="https://example.invalid" voteThreshold={5}
         onVote={(id, result) => probe.voteResults.push({ id, result })} onClose={() => {}} />);
+      probe.renderPanel = (wallet, incidentId, profile) => root.render(<DonationPanel key={wallet + incidentId + profile}
+        wallet={wallet} incidentId={incidentId} profile={profile} />);
+      function ObservedSection({ wallet, incidentId }) {
+        useLayoutEffect(() => {
+          probe.layouts.push({ wallet, incidentId, aborted: probe.statusCalls.map(call => call.aborted),
+            snapshotVisible: document.body.textContent.includes('d1_donor_status_snapshot'),
+            originalVisible: document.body.textContent.includes('a'.repeat(64)) });
+        }, [wallet, incidentId]);
+        return <DonationSection wallet={wallet} incidentId={incidentId} enabled externalBusy={false} onBusyChange={() => {}} />;
+      }
+      probe.renderSection = (wallet, incidentId) => root.render(<ObservedSection wallet={wallet} incidentId={incidentId} />);
       probe.unmount = () => root.unmount();
       probe.render('incident:original');`);
     const aliases = Object.fromEntries([
-      '../lib/i18n', '../lib/d1/public-config', '../lib/d1/donation-journal', '../lib/d1/donation-flow', '../lib/d1/donation-recovery',
+      '../lib/i18n', '../lib/d1/public-config', '../lib/d1/donation-journal', '../lib/d1/donation-flow', '../lib/d1/donation-recovery', '../lib/d1/donor-status-client',
       '@/lib/i18n', '@/lib/vaquitas', '@/lib/donate', '@/lib/vote', './D1Readiness', '@stellar/freighter-api', 'lucide-react',
     ].map(name => [name + '$', portFile]));
     // Only the installed compiled webpack API is loaded: no Next config, server or env loader.
@@ -127,6 +168,11 @@ type Probe = {
   calls: Record<'prepare' | 'sign' | 'send' | 'check' | 'wallet' | 'vote', number>;
   hold: string; pending: number; completed: number; disposed: string[]; configProfiles: string[];
   voteResults: unknown[]; release(): void; render(incidentId: string): void; unmount(): void;
+  statusCalls: { profile: string; operationId: string; transactionHash: string; donor: string; aborted: boolean }[];
+  statusMode: string; cached: boolean; mutations: number; recoveries: number;
+  renderPanel(wallet: string, incidentId: string, profile: string): void;
+  renderSection(wallet: string, incidentId: string): void;
+  layouts: { wallet: string; incidentId: string; aborted: boolean[]; snapshotVisible: boolean; originalVisible: boolean }[];
 };
 type BrowserWindow = typeof window & { donorProbe: Probe; journalModule: typeof import('../../src/lib/d1/donation-journal'); journal: DonationJournalV2 };
 const test = base.extend<{ pages: [Page, Page] }>({
@@ -145,6 +191,8 @@ const test = base.extend<{ pages: [Page, Page] }>({
       });
       const pages: [Page, Page] = [await context.newPage(), await context.newPage()];
       for (const page of pages) { page.on('pageerror', error => errors.push(error.message)); await page.goto(origin); }
+      // Activate the UI tab: rendered background pages can throttle stability frames to 1 Hz.
+      await pages[0].bringToFront();
       await use(pages);
       expect(blocked).toEqual([]); expect(errors).toEqual([]);
     } finally { await browser.close(); }
@@ -160,6 +208,11 @@ async function hold(page: Page, action: string) {
 }
 async function release(page: Page) { await page.evaluate(() => (window as BrowserWindow).donorProbe.release()); }
 async function calls(page: Page) { return page.evaluate(() => (window as BrowserWindow).donorProbe.calls); }
+function donationStatus(page: Page) {
+  // Voting now has its own live region; assert the original donation status, not an unrelated status.
+  return page.locator('section').filter({ has: page.getByRole('heading', { name: 'd1_donation_title', exact: true }) })
+    .getByRole('status', { name: '', exact: true });
+}
 async function retainedOnly(page: Page) {
   await expect(page.locator('input[name="amount"]')).toHaveCount(0);
   await expect(page.getByRole('button', { name: /^d1_(prepare|send|sign)/ })).toHaveCount(0);
@@ -168,7 +221,7 @@ async function retainedOnly(page: Page) {
   await expect(page.getByText('d1_settlement_unknown', { exact: true })).toBeVisible();
 }
 
-test('production panel keeps actions explicit, excludes busy wallet/vote work and retains unknown/observed payments', async ({ pages: [page] }) => {
+test('production panel keeps preparation/signing explicit and excludes busy wallet/vote work', async ({ pages: [page] }) => {
   await connect(page);
   expect(await calls(page)).toEqual({ prepare: 0, sign: 0, send: 0, check: 0, wallet: 1, vote: 0 });
   await page.getByLabel('amount_aria', { exact: false }).fill('1.0000001');
@@ -200,20 +253,41 @@ test('production panel keeps actions explicit, excludes busy wallet/vote work an
   expect(await page.evaluate(() => (window as BrowserWindow).donorProbe.voteResults)).toEqual([
     { id: 'incident:original', result: { votes: 4, donationStatus: 'community' } },
   ]);
+  expect(await calls(page)).toEqual({ prepare: 1, sign: 1, send: 0, check: 0, wallet: 1, vote: 1 });
+});
+
+test('production panel retains the unknown original after voting and sending', async ({ pages: [page] }) => {
+  await connect(page);
+  await page.getByLabel('amount_aria', { exact: false }).fill('1.0000001');
+  await page.getByRole('button', { name: 'd1_prepare', exact: true }).click();
+  await page.getByRole('button', { name: 'd1_sign:1.0000001', exact: true }).click();
+  await page.getByRole('button', { name: 'vote_cta', exact: true }).click();
+  const send = page.getByRole('button', { name: 'd1_send:1.0000001', exact: true });
+  await expect(send).toBeEnabled();
   await hold(page, 'send'); await send.click();
   await expect(send).toBeDisabled(); await release(page);
-  await expect(page.getByRole('status')).toHaveText('d1_submitted_unverified');
+  await expect(donationStatus(page)).toHaveText('d1_submitted_unverified');
   await retainedOnly(page);
+  expect(await calls(page)).toEqual({ prepare: 1, sign: 1, send: 1, check: 0, wallet: 1, vote: 1 });
+});
+
+test('production panel explicitly observes and recovers the retained exact-amount original', async ({ pages: [page] }) => {
+  await connect(page);
+  await page.getByLabel('amount_aria', { exact: false }).fill('1.0000001');
+  await page.getByRole('button', { name: 'd1_prepare', exact: true }).click();
+  await page.getByRole('button', { name: 'd1_sign:1.0000001', exact: true }).click();
+  await page.getByRole('button', { name: 'd1_send:1.0000001', exact: true }).click();
+  await expect(donationStatus(page)).toHaveText('d1_submitted_unverified');
   expect((await calls(page)).check).toBe(0);
   await hold(page, 'check');
   const check = page.getByRole('button', { name: 'd1_check_original', exact: true });
   await check.click(); await expect(check).toBeDisabled(); await release(page);
-  await expect(page.getByRole('status')).toHaveText('d1_observed');
+  await expect(donationStatus(page)).toHaveText('d1_observed');
   await expect(page.locator('time')).toHaveAttribute('datetime', '2027-01-15T08:05:00Z');
   await retainedOnly(page);
   await page.getByRole('button', { name: 'd1_recover', exact: true }).click();
   await expect(check).toBeEnabled(); await retainedOnly(page);
-  expect(await calls(page)).toEqual({ prepare: 1, sign: 1, send: 1, check: 1, wallet: 1, vote: 1 });
+  expect(await calls(page)).toEqual({ prepare: 1, sign: 1, send: 1, check: 1, wallet: 1, vote: 0 });
 });
 
 test('pending panel completions cannot repaint a changed incident or an unmounted panel', async ({ pages: [page] }) => {
@@ -221,7 +295,7 @@ test('pending panel completions cannot repaint a changed incident or an unmounte
   await page.getByRole('button', { name: 'd1_prepare', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.pending)).toBe(1);
   await page.evaluate(() => (window as BrowserWindow).donorProbe.render('incident:new'));
-  await expect(page.getByRole('status')).toHaveText('d1_ready');
+  await expect(donationStatus(page)).toHaveText('d1_ready');
   await release(page);
   await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.completed)).toBe(1);
   await expect(page.locator('input[name="amount"]')).toBeVisible();
@@ -267,6 +341,139 @@ test('late B configuration cannot repaint an unmounted donor view', async ({ pag
   await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.pending)).toBe(0);
   await expect(page.locator('#root')).toBeEmpty();
   expect(await calls(page)).toEqual({ prepare: 0, sign: 0, send: 0, check: 0, wallet: 1, vote: 0 });
+});
+
+async function claimedOriginal(page: Page, profile = 'A') {
+  await connect(page);
+  if (profile === 'B') await page.getByRole('radio', { name: 'd1_profile_b', exact: true }).check();
+  await page.getByRole('button', { name: 'd1_prepare', exact: true }).click();
+  await page.getByRole('button', { name: 'd1_sign:5', exact: true }).click();
+  await page.getByRole('button', { name: 'd1_send:5', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'd1_check_original', exact: true })).toBeEnabled();
+}
+async function observedOriginal(page: Page, profile = 'A') {
+  await claimedOriginal(page, profile);
+  await page.getByRole('button', { name: 'd1_check_original', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true })).toBeEnabled();
+}
+async function readonlyCounters(page: Page) {
+  return page.evaluate(() => { const p = (window as BrowserWindow).donorProbe;
+    return { calls: p.calls, mutations: p.mutations, recoveries: p.recoveries }; });
+}
+
+test('donor status requires a new explicit observation, not a hash-only claim or restored cache', async ({ pages: [page] }) => {
+  await claimedOriginal(page);
+  const lookup = page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true });
+  await expect(lookup).toBeDisabled();
+  await expect(page.getByText('d1_donor_status_requires_observation', { exact: true })).toBeVisible();
+  await page.evaluate(() => { (window as BrowserWindow).donorProbe.cached = true; });
+  await page.getByRole('button', { name: 'd1_recover', exact: true }).click();
+  await expect(donationStatus(page)).toHaveText('d1_observed');
+  await expect(lookup).toBeDisabled();
+  await page.getByRole('button', { name: 'd1_check_original', exact: true }).click();
+  await expect(lookup).toBeEnabled();
+  expect(await page.evaluate(() => (window as BrowserWindow).donorProbe.statusCalls)).toEqual([]);
+  expect((await calls(page)).check).toBe(1);
+});
+
+for (const profile of ['A', 'B']) test(`donor status ${profile} shows stored history without further financial or journal effects`, async ({ pages: [page] }) => {
+  await observedOriginal(page, profile);
+  const before = await readonlyCounters(page);
+  await hold(page, 'status');
+  const lookup = page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true });
+  await lookup.click();
+  await expect(lookup).toBeDisabled();
+  await expect(page.getByRole('radio', { name: 'd1_profile_a', exact: true })).toBeDisabled();
+  await lookup.dispatchEvent('click');
+  expect(await page.evaluate(() => (window as BrowserWindow).donorProbe.statusCalls)).toEqual([
+    { profile, operationId: '9223372036854775807', transactionHash: 'a'.repeat(64), donor: 'synthetic-donor', aborted: false },
+  ]);
+  await release(page);
+  await expect(page.getByRole('status', { name: 'd1_donor_status_title', exact: true })).toContainText('d1_donor_status_snapshot');
+  await expect(page.getByText('d1_donor_status_succeeded_observed', { exact: true })).toBeVisible();
+  await expect(page.getByText('b'.repeat(64), { exact: true })).toBeVisible();
+  await expect(page.getByText('d1_donor_status_history_notice', { exact: true })).toBeVisible();
+  expect(await readonlyCounters(page)).toEqual(before);
+  await retainedOnly(page);
+});
+
+test('donor status failure keeps the original, performs no recovery write or automatic retry, and focuses its alert', async ({ pages: [page] }) => {
+  await observedOriginal(page);
+  const before = await readonlyCounters(page);
+  await page.evaluate(() => { (window as BrowserWindow).donorProbe.statusMode = 'unavailable'; });
+  await page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true }).click();
+  const alert = page.getByRole('alert');
+  await expect(alert).toHaveText('d1_donor_status_unavailable');
+  await expect(alert).toBeFocused();
+  expect(await readonlyCounters(page)).toEqual(before);
+  expect(await page.evaluate(() => (window as BrowserWindow).donorProbe.statusCalls.length)).toBe(1);
+  await retainedOnly(page);
+});
+
+for (const change of ['wallet', 'incident', 'profile', 'unmount']) test(`donor status cancels and discards a late completion after ${change} changes`, async ({ pages: [page] }) => {
+  await observedOriginal(page);
+  const before = await readonlyCounters(page);
+  await hold(page, 'status');
+  await page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.pending)).toBe(1);
+  await page.evaluate(change => {
+    const p = (window as BrowserWindow).donorProbe;
+    if (change === 'unmount') p.unmount();
+    else p.renderPanel(change === 'wallet' ? 'synthetic-new-donor' : 'synthetic-donor',
+      change === 'incident' ? 'incident:new' : 'incident:original', change === 'profile' ? 'B' : 'A');
+  }, change);
+  await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.statusCalls[0].aborted)).toBe(true);
+  await release(page);
+  await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.pending)).toBe(0);
+  await expect(page.getByText('d1_donor_status_snapshot', { exact: true })).toHaveCount(0);
+  const after = await readonlyCounters(page);
+  expect(after.calls).toEqual(before.calls); expect(after.mutations).toBe(before.mutations);
+  expect(await page.evaluate(() => (window as BrowserWindow).donorProbe.statusCalls.length)).toBe(1);
+  if (change === 'unmount') await expect(page.locator('#root')).toBeEmpty();
+  else await expect(page.getByRole('button', { name: 'd1_prepare', exact: true })).toBeEnabled();
+});
+
+async function observedSection(page: Page) {
+  await page.addScriptTag({ content: bundle });
+  await page.evaluate(() => (window as BrowserWindow).donorProbe.renderSection('synthetic-donor', 'incident:original'));
+  await page.getByRole('button', { name: 'd1_prepare', exact: true }).click();
+  await page.getByRole('button', { name: 'd1_sign:5', exact: true }).click();
+  await page.getByRole('button', { name: 'd1_send:5', exact: true }).click();
+  await page.getByRole('button', { name: 'd1_check_original', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true })).toBeEnabled();
+}
+
+test('donor status completed snapshot is absent in the first new production-section layout', async ({ pages: [page] }) => {
+  await observedSection(page);
+  await page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true }).click();
+  await expect(page.getByRole('status', { name: 'd1_donor_status_title', exact: true })).toContainText('d1_donor_status_snapshot');
+  const before = await calls(page);
+  await page.evaluate(() => (window as BrowserWindow).donorProbe.renderSection('synthetic-new-donor', 'incident:original'));
+  await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.layouts.length)).toBe(2);
+  expect(await page.evaluate(() => (window as BrowserWindow).donorProbe.layouts[1])).toMatchObject({
+    wallet: 'synthetic-new-donor', snapshotVisible: false, originalVisible: false,
+  });
+  await expect(page.getByRole('button', { name: 'd1_prepare', exact: true })).toBeEnabled();
+  expect(await calls(page)).toEqual(before);
+});
+
+test('donor status pending lookup is cancelled before the first new production-section layout', async ({ pages: [page] }) => {
+  await observedSection(page);
+  const before = await calls(page);
+  await hold(page, 'status');
+  await page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.pending)).toBe(1);
+  await page.evaluate(() => (window as BrowserWindow).donorProbe.renderSection('synthetic-new-donor', 'incident:original'));
+  await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.layouts.length)).toBe(2);
+  expect(await page.evaluate(() => (window as BrowserWindow).donorProbe.layouts[1])).toMatchObject({
+    wallet: 'synthetic-new-donor', aborted: [true], snapshotVisible: false, originalVisible: false,
+  });
+  await release(page);
+  await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.pending)).toBe(0);
+  await expect(page.getByRole('radio', { name: 'd1_profile_a', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'd1_prepare', exact: true })).toBeEnabled();
+  await expect(page.getByText('d1_donor_status_snapshot', { exact: true })).toHaveCount(0);
+  expect(await calls(page)).toEqual(before);
 });
 
 // Opaque journal bytes deliberately do not claim signature validity or coordinator coverage.

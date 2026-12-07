@@ -189,10 +189,16 @@ test.beforeAll(async () => {
   const entry = join(dir, 'entry.tsx');
 
   writeFileSync(ports, `
-    export const p={calls:[],pending:0,complete(){},unmount(){}};
+    export const p={calls:[],pending:0,statusLookups:0,messageSigns:0,complete(){},unmount(){}};
     const originals=new Map();
     export const signTransaction=async()=>{
       throw Error('real wallet forbidden')
+    };
+    export const signMessage=async()=>{
+      p.messageSigns++;throw Error('real wallet forbidden')
+    };
+    export const lookupDonorPaymentStatus=async()=>{
+      p.statusLookups++;throw Error('unexpected donor lookup')
     };
     export function donationRecovery(session){
       return {session,evidence:null,deadline:null}
@@ -264,6 +270,7 @@ test.beforeAll(async () => {
   const aliases = Object.fromEntries([
     '../lib/d1/donation-flow',
     '../lib/d1/donation-recovery',
+    '../lib/d1/donor-status-client',
     '@stellar/freighter-api',
   ].map(x => [x + '$', ports]));
   const { webpack } = require('next/dist/compiled/webpack/bundle5')();
@@ -382,13 +389,16 @@ test('independent mounted keyboard, busy exclusion, stale config/result and real
       }
       const after = await snapshot();
       d.close(); r.close();
-      return { before, after, losers, calls: p.calls, pending: p.pending };
+      return { before, after, losers, calls: p.calls, pending: p.pending,
+        statusLookups: p.statusLookups, messageSigns: p.messageSigns };
     }, { a, b });
 
     expect(digest(result.after)).toBe(digest(result.before));
     expect(result.losers).toEqual([false, false, false, false]);
     expect(result.calls).toEqual([b.namespace]);
     expect(result.pending).toBe(0);
+    expect(result.statusLookups).toBe(0);
+    expect(result.messageSigns).toBe(0);
     expect(blocked).toEqual([]);
     expect(errors).toEqual([]);
   } finally {

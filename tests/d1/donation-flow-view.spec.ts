@@ -27,7 +27,13 @@ const config = { network: 'TESTNET' as const, pool_public_key: Keypair.fromRawEd
 const snapshot = buildDonationTransaction({ config, request_id: config.namespace,
   donor: Keypair.fromRawEd25519Seed(Buffer.alloc(32, 74)).publicKey(), incident_id: 'incident:full', asset: { type: 'native' }, amount: '1.0000001' },
 { sequence: '42', fee: '100', timebounds: { minTime: 0, maxTime: 1800000000 } });
-function view() { return load('../../src/components/D1DonationPanel.tsx', { '../lib/i18n': i18n }).D1DonationView as typeof View; }
+function view() {
+  return load('../../src/components/D1DonationPanel.tsx', {
+    '../lib/i18n': i18n,
+    // Compile the real child with React's JSX runtime, not Playwright's mount-descriptor transform.
+    './D1DonorStatusView': { __esModule: true, default: load('../../src/components/D1DonorStatusView.tsx').default },
+  }).D1DonationView as typeof View;
+}
 function props(): ComponentProps<typeof View> {
   return { config, recovery: null, amount: '1.0000001', busy: false, status: 'ready', error: '', t,
     onAmountChange() {}, onPrepare() {}, onSign() {}, onSend() {}, onCheck() {}, onRecover() {} };

@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useId, useRef, useState } from 'react';
-import { signTransaction } from '@stellar/freighter-api';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { signMessage, signTransaction } from '@stellar/freighter-api';
 import { useLang, type StrKey } from '../lib/i18n';
 import type { D1Config } from '../lib/d1/commands';
 import { readD1PublicConfig } from '../lib/d1/public-config';
@@ -9,6 +9,9 @@ import { openDonationJournal, type DonationJournalV2 } from '../lib/d1/donation-
 import { createDonationFlow, type DonationFlow } from '../lib/d1/donation-flow';
 import { donationRecovery, type DonationRecovery } from '../lib/d1/donation-recovery';
 import type { D1Profile } from '../lib/d1/profile';
+import type { DonationEvidence } from '../lib/d1/donation-evidence';
+import { lookupDonorPaymentStatus, type DonorStatusLookupResult } from '../lib/d1/donor-status-client';
+import D1DonorStatusView from './D1DonorStatusView';
 
 type Status = 'loading' | 'connect' | 'ready' | 'prepared' | 'signed' | 'submitted_unverified' | 'observed' | 'unresolved' | 'unavailable';
 const statusKeys: Record<Status, StrKey> = {
@@ -20,15 +23,17 @@ type ViewProps = {
   t: (key: StrKey, vars?: Record<string, string | number>) => string;
   onAmountChange: (amount: string) => void;
   onPrepare: () => void; onSign: () => void; onSend: () => void; onCheck: () => void; onRecover: () => void;
+  lookupAvailable?: boolean; donorStatus?: DonorStatusLookupResult | null; onLookup?: () => void;
 };
 const buttonClass = 'min-h-12 w-full rounded border border-[var(--gold-primary)] px-2 py-2 text-xs font-semibold text-[var(--gold-primary)] disabled:opacity-40';
 
 /** Rendering boundary also used by offline accessibility/state checks. No financial effects. */
-export function D1DonationView({ config, recovery, amount, busy, status, error, t, onAmountChange, onPrepare, onSign, onSend, onCheck, onRecover }: ViewProps) {
+export function D1DonationView({ config, recovery, amount, busy, status, error, t, onAmountChange, onPrepare, onSign, onSend, onCheck, onRecover,
+  lookupAvailable = false, donorStatus = null, onLookup = () => undefined }: ViewProps) {
   const id = useId();
   const original = recovery?.session.snapshot;
   return (
-    <section className="space-y-2 text-xs" aria-busy={busy}>
+    <section className="space-y-2 text-xs" aria-busy={busy} aria-labelledby={`${id}-title`}>
       <h3 id={`${id}-title`} className="font-semibold text-[var(--text-heading)]">{t('d1_donation_title')}</h3>
       <p role="status" aria-live="polite">{t(statusKeys[status])}{busy ? ` · ${t('d1_working')}` : ''}</p>
       <p className="text-[var(--text-muted)]">{t('d1_repeat_limit')}</p>
@@ -58,7 +63,10 @@ export function D1DonationView({ config, recovery, amount, busy, status, error, 
           {recovery.evidence && <p>{t('d1_cached_evidence_notice')}</p>}
           {recovery.session.state === 'intent' && <button type="button" disabled={busy} onClick={onSign} className={buttonClass}>{t('d1_sign', { amount: original.intent.amount })}</button>}
           {recovery.session.state === 'signed' && <button type="button" disabled={busy} onClick={onSend} className={buttonClass}>{t('d1_send', { amount: original.intent.amount })}</button>}
-          {recovery.session.state === 'submission_claimed' && <button type="button" disabled={busy} onClick={onCheck} className={buttonClass}>{t('d1_check_original')}</button>}
+          {recovery.session.state === 'submission_claimed' && <>
+            <button type="button" disabled={busy} onClick={onCheck} className={buttonClass}>{t('d1_check_original')}</button>
+            <D1DonorStatusView available={lookupAvailable} busy={busy} result={donorStatus} onLookup={onLookup} t={t} />
+          </>}
         </div>
       )}
       {config && <button type="button" disabled={busy} onClick={onRecover} className={buttonClass}>{t('d1_recover')}</button>}
@@ -87,13 +95,25 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
   const [status, setStatus] = useState<Status>('loading');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(true);
+  const [statusEvidence, setStatusEvidence] = useState<DonationEvidence | null>(null);
+  const [donorStatus, setDonorStatus] = useState<DonorStatusLookupResult | null>(null);
+  const scopeController = useRef<AbortController | null>(null);
+  const pendingLookup = useRef<{ controller: AbortController; release: () => void } | null>(null);
   const flowRef = useRef<DonationFlow | null>(null);
   const generation = useRef(0);
   const inFlight = useRef(false);
   const regionRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (error) regionRef.current?.querySelector<HTMLElement>('[role="alert"]')?.focus(); }, [error]);
+  useEffect(() => {
+    if (error || donorStatus?.status === 'unavailable') regionRef.current?.querySelector<HTMLElement>('[role="alert"]')?.focus();
+  }, [error, donorStatus]);
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
+  useLayoutEffect(() => () => {
+    // Cancel this read at the context commit, before late signer/fetch microtasks.
+    const pending = pendingLookup.current;
+    pendingLookup.current = null;
+    if (pending) { pending.controller.abort(); inFlight.current = false; pending.release(); }
+  }, [wallet, incidentId, profile]);
   useEffect(() => () => onExecutionChange?.(false), [onExecutionChange]);
   useEffect(() => {
     const version = ++generation.current;
@@ -101,6 +121,7 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
     let journal: DonationJournalV2 | undefined, flow: DonationFlow | undefined;
     const current = () => !controller.signal.aborted && generation.current === version;
     setConfig(null); setRecovery(null); setError(''); setBusy(!!wallet); setStatus(wallet ? 'loading' : 'connect');
+    setStatusEvidence(null); setDonorStatus(null); scopeController.current = controller;
     flowRef.current = null; inFlight.current = false;
     if (wallet) void (async () => {
       try {
@@ -121,7 +142,7 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
         if (current()) { setError(safeError(failure)); setStatus('unavailable'); }
       } finally { if (current()) setBusy(false); }
     })();
-    return () => { controller.abort(); flow?.dispose(); journal?.close(); generation.current++; flowRef.current = null; };
+    return () => { controller.abort(); flow?.dispose(); journal?.close(); generation.current++; flowRef.current = null; scopeController.current = null; };
   }, [wallet, incidentId, profile]);
 
   async function run(action: 'prepare' | 'sign' | 'send' | 'check' | 'recover') {
@@ -129,9 +150,11 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
     if (!flow || inFlight.current || externalBusy) return;
     const current = () => generation.current === version && flowRef.current === flow;
     inFlight.current = true; onBusyChange?.(true); onExecutionChange?.(true); setBusy(true); setError('');
+    setStatusEvidence(null); setDonorStatus(null);
     try {
       let retained = recovery;
       let nextStatus: Status | undefined;
+      let observed: DonationEvidence | null = null;
       if (action === 'prepare') retained = await flow.prepare(amount);
       else if (action === 'recover') retained = await flow.recover();
       else if (retained) {
@@ -143,10 +166,12 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
         else if (action === 'check') {
           const observation = await flow.check(retained.session);
           retained = donationRecovery(retained.session, observation.state === 'observed' ? observation.evidence : retained.evidence);
+          // Only this explicit observation branch may enable status lookup, never restored cache.
+          observed = observation.state === 'observed' ? retained.evidence : null;
           nextStatus = observation.state === 'observed' ? 'observed' : 'unresolved';
         }
       }
-      if (current()) { setRecovery(retained); setStatus(nextStatus ?? statusFor(retained)); }
+      if (current()) { setRecovery(retained); setStatus(nextStatus ?? statusFor(retained)); setStatusEvidence(observed); }
     } catch (failure) {
       // A failed claim acknowledgement may still have persisted. Read back; never offer a fresh payment as recovery.
       let retained: DonationRecovery | null = null;
@@ -157,7 +182,30 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
       }
     } finally { if (current()) { inFlight.current = false; onBusyChange?.(false); onExecutionChange?.(false); setBusy(false); } }
   }
+  const lookupAvailable = statusEvidence !== null && recovery?.session.state === 'submission_claimed' &&
+    statusEvidence.request_id === recovery.session.requestId && statusEvidence.request_id === recovery.session.snapshot.intent.request_id &&
+    statusEvidence.incident_id === incidentId && statusEvidence.payment.donor === wallet &&
+    statusEvidence.payment.transaction_hash === recovery.session.snapshot.transactionHash;
+
+  async function lookupStatus() {
+    const flow = flowRef.current, scope = scopeController.current, version = generation.current;
+    if (!flow || !scope || scope.signal.aborted || !config || !statusEvidence || !lookupAvailable || inFlight.current || externalBusy) return;
+    const pending = { controller: new AbortController(), release: () => { onBusyChange?.(false); onExecutionChange?.(false); } };
+    pendingLookup.current = pending;
+    const current = () => generation.current === version && flowRef.current === flow && scopeController.current === scope &&
+      !scope.signal.aborted && pendingLookup.current === pending && !pending.controller.signal.aborted;
+    inFlight.current = true; onBusyChange?.(true); onExecutionChange?.(true); setBusy(true); setError(''); setDonorStatus(null);
+    try {
+      const result = await lookupDonorPaymentStatus({ config, evidence: statusEvidence, profile, signMessage, signal: pending.controller.signal });
+      if (current()) setDonorStatus(result);
+    } catch {
+      if (current()) setDonorStatus({ status: 'unavailable' });
+    } finally {
+      if (current()) { pendingLookup.current = null; inFlight.current = false; pending.release(); setBusy(false); }
+    }
+  }
   return <div ref={regionRef}><D1DonationView config={config} recovery={recovery} amount={amount} busy={busy || externalBusy} status={status} error={error} t={t}
+    lookupAvailable={lookupAvailable} donorStatus={donorStatus} onLookup={() => void lookupStatus()}
     onAmountChange={value => { setAmount(value); setError(''); }} onPrepare={() => void run('prepare')}
     onSign={() => void run('sign')} onSend={() => void run('send')} onCheck={() => void run('check')} onRecover={() => void run('recover')} /></div>;
 }

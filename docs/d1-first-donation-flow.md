@@ -9,6 +9,7 @@
 3. Review the retained exact amount, configured pool, full incident, namespace, donor, request UUID and original transaction hash. Select **Sign exactly … XLM**. Signing does not send.
 4. Select **Send signed … XLM once**. A durable claim must succeed before the one POST of the exact retained wallet bytes. An HTTP response is unverified, not payment evidence.
 5. Select **Explicitly check original payment** to read that original hash, its single payment operation and ledger from fixed Testnet Horizon. There is no automatic polling. A matching observation displays the immutable ledger-confirmation time plus 300 seconds, not a new deadline.
+6. After that explicit observation in this panel, select **Check my donation status**. Freighter signs a personal message, not a transaction. The [status-only lookup](d1-donor-status-ui.md) shows stored allocations and issuance history for the exact original payment. It neither performs another Horizon check nor unlocks another donation.
 
 > **Repeat-donation limitation:** another donation by the same wallet to the same D1 network/pool/namespace/incident remains retained until an accepted active-beneficiary-CB query is integrated. Confirming the pool payment does not unlock another payment. This is a temporary integration limitation, not a permanent product cap.
 
@@ -26,14 +27,15 @@
 
 Changing profile sends nothing and releases nothing. Selection is locked synchronously during an explicit financial action, including wallet/storage waits. Configuration loading alone does not steal native radio focus or prevent another selection. A changed/unmounted panel rejects late results and cannot start a late network send; return to the original profile to recover its unchanged original. Both profiles keep independent network/pool/namespace scopes in the same existing journal; switching is not permission to resend an A payment as B.
 
-The browser uses the IndexedDB journal `vaca-d1-donations`. Recovery reconstructs unsigned XDR and validates retained signatures through `donation-session`; optional opaque journal resolution evidence passes `validateStoredDonationEvidence`. This is consistency checking, **not authentication of local storage**. There is no new resolution writer, import/export channel, backend donor-status endpoint or active-CB resolver. Fresh observations are held in the current panel only; after reload explicitly check again. No secrets are exported.
+The browser uses the IndexedDB journal `vaca-d1-donations`. Recovery reconstructs unsigned XDR and validates retained signatures through `donation-session`; optional opaque journal resolution evidence passes `validateStoredDonationEvidence`. This is consistency checking, **not authentication of local storage**. There is no new resolution writer, import/export channel or active-CB resolver. The signed donor-status endpoint is consumed only as a read of stored history; it does not release the original. Fresh observations are held in the current panel only; after reload explicitly check again before using status lookup. No secrets are exported.
 
 ## Boundaries to review
 
 - `donation-flow.ts`: scope recovery first; decimal text normalization without floats; native XLM only; explicit helper composition. The fixed 180-second transaction validity window is separate from the D1 original-confirmation-plus-300-second deadline.
 - `donation-account.ts`: fixed `https://horizon-testnet.stellar.org/accounts/{validated-account}`, credential-free GET, redirects rejected, JSON limited to 65,536 bytes and a five-second deadline even for abort-ignoring transports. Missing/wrong accounts and invalid sequences fail before acquisition.
 - `donation-recovery.ts`: full context and retained original validation, optional cached evidence validation, immutable deadline, no scope release.
-- `D1DonationPanel.tsx`: visible amount label, named form, exact amount on sign/send controls, in-flight exclusion, live results/errors and stale/unmount suppression. No automatic signature, submission or observation. Async completions from an old wallet/incident cannot update the current panel.
+- `D1DonationPanel.tsx`: visible amount label, named form, exact amount on sign/send controls, in-flight exclusion, live results/errors and stale/unmount suppression. No automatic signature, submission or observation. Async completions from an old wallet/incident/profile cannot update the current panel. A separate in-memory explicit-observation marker enables status lookup; restored cache never supplies that marker.
+- `D1DonorStatusView.tsx` / `donor-status-client.ts`: explicit personal-message lookup, original-bound snapshot, distinct historical labels, cancellation and no journal mutation. See [client transport](d1-donor-status-client.md) and [proxy](d1-donor-status-proxy.md).
 - `VaquitaAside.tsx`: only the legacy donation invocation is replaced. Wallet connection, balance display, vote/cooldown and incident rendering remain separate. Donation work disables wallet/vote controls and vice versa.
 
 ## Offline checks
@@ -49,7 +51,7 @@ SSR view checks use the existing TypeScript `transpileModule`/ReactJSX approach 
 
 ### Portable browser regressions (S4/S7)
 
-`tests/d1/donation-flow-browser.spec.ts` adds three new regressions derived from current production and the existing fixtures. It is **not a byte-exact adoption or rerun of the disposable independent probes**. The earlier artifact handoff returned ENOENT and the then-missing test selection returned `Error: No tests found.` (exit 1, zero tests); that was unavailable input, not a product failure.
+`tests/d1/donation-flow-browser.spec.ts` contains the original donor/profile regressions and the status-only UI cases. The original three-case set described below was **not a byte-exact adoption or rerun of the disposable independent probes**. The earlier artifact handoff returned ENOENT and the then-missing test selection returned `Error: No tests found.` (exit 1, zero tests); that was unavailable input, not a product failure.
 
 | Regression | What it proves | What it does not prove |
 | --- | --- | --- |
@@ -65,6 +67,6 @@ Supply `D1_TEST_BROWSER` and, where required, `LD_LIBRARY_PATH` through the proc
 node node_modules/@playwright/test/cli.js test --config playwright.d1.config.ts tests/d1/donation-flow-browser.spec.ts
 ```
 
-Observed scoped result: **3/3 browser regressions passed** (22.6 seconds), and the donor scoped TypeScript project passed with no output. One fixture-only `Window` intersection annotation correction resolved the initial TypeScript diagnostics; the first browser run had also passed all three cases. No production correction was made, and no new product RED is claimed.
+Historical result before the status-only integration: **3/3 browser regressions passed** (22.6 seconds), and the donor scoped TypeScript project passed with no output. One fixture-only `Window` intersection annotation correction resolved the initial TypeScript diagnostics; the first browser run had also passed all three cases. No production correction was made, and no new product RED is claimed.
 
-The parent subsequently ran one combined offline suite: **640/640 tests passed**, full-project TypeScript and whitespace passed, with no production correction. These retained regressions complement the parent-recorded independent DOM and real coordinator/IndexedDB probes; they do not replace that evidence or establish live Freighter/backend, production-build, deployment or financial acceptance. Wallet/network correctness and concurrent durable submissions remain named high-risk boundaries.
+The parent subsequently ran one combined offline suite, also before the status-only integration: **640/640 tests passed**, full-project TypeScript and whitespace passed, with no production correction. These retained regressions complement the parent-recorded independent DOM and real coordinator/IndexedDB probes; they do not replace that evidence or establish live Freighter/backend, production-build, deployment or financial acceptance. Wallet/network correctness and concurrent durable submissions remain named high-risk boundaries.
