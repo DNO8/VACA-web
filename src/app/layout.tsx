@@ -3,6 +3,7 @@ import './globals.css';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import { LangProvider } from '@/lib/i18n';
 import { Analytics } from '@vercel/analytics/next';
+import { siteMetadata } from '@/lib/site-metadata';
 
 export const viewport: Viewport = {
   themeColor: '#D4AF37',
@@ -11,12 +12,7 @@ export const viewport: Viewport = {
   colorScheme: 'dark',
 };
 
-export const metadata: Metadata = {
-  title: 'V.A.C.A. — Resiliencia humanitaria sobre Stellar',
-  description:
-    'Plataforma de logística humanitaria post-catástrofe: tokeniza necesidades, distribuye USDC con Claimable Balances y emite Proof of Aid verificable en Stellar Testnet. Simulación enfocada en las regiones de Chile.',
-  applicationName: 'V.A.C.A.',
-};
+export const metadata: Metadata = siteMetadata;
 
 export default function RootLayout({
   children,
