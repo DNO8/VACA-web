@@ -1,17 +1,14 @@
 import { test as base, expect, chromium, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import type { DonationJournal, DonationJournalRecord } from '../../src/lib/d1/donation-journal';
+import { Keypair, Networks, Transaction } from '@stellar/stellar-sdk';
+import { createDonationFlow } from '../../src/lib/d1/donation-flow';
+import type { DonationJournalRecord, DonationJournalV3 } from '../../src/lib/d1/donation-journal';
 
-// This contract compiles against v1: RED must be behavioral, not a missing export.
-type V2 = DonationJournal & {
-  readScope(scope: string): Promise<Readonly<{ record: DonationJournalRecord; active: boolean; resolution: string | null }> | null>;
-  readResolution(requestId: string): Promise<string | null>;
-};
 declare global {
   interface Window {
-    v2Module: { openDonationJournal(factory: IDBFactory, name: string): Promise<V2> };
-    v2Journal: V2;
+    v2Module: { openDonationJournal(factory: IDBFactory, name: string): Promise<DonationJournalV3> };
+    v2Journal: DonationJournalV3;
     v2Name: string;
   }
 }
@@ -42,7 +39,7 @@ async function open(page: Page) {
     } catch (error) { return { error: (error as Error).message }; }
   });
 }
-async function call(page: Page, method: keyof V2, args: unknown[] = []) {
+async function call(page: Page, method: keyof DonationJournalV3, args: unknown[] = []) {
   return page.evaluate(async ({ method, args }) => {
     try {
       const operation = window.v2Journal[method] as (...args: unknown[]) => unknown;
@@ -140,19 +137,19 @@ const test = base.extend<{ pages: [Page, Page]; dbName: string }>({
   },
 });
 
-test('fresh v2 exposes immutable scope views without changing donation envelopes', async ({ pages: [a] }) => {
+test('fresh v3 exposes immutable scope views without changing donation envelopes', async ({ pages: [a] }) => {
   expect(await open(a)).toEqual({ opened: true });
   expect(await call(a, 'readScope', [scope])).toEqual({ value: null });
   expect(await call(a, 'readResolution', [id])).toEqual({ value: null });
   expect(await call(a, 'acquire', [scope, id, intent])).toEqual({ value: { acquired: true, record: original } });
-  expect(await call(a, 'readScope', [scope])).toEqual({ value: activeView });
+  expect(await call(a, 'readScope', [scope])).toEqual({ value: { ...activeView, discardable: true } });
   expect(await a.evaluate(async scope => {
     const first = await window.v2Journal.readScope(scope), second = await window.v2Journal.readScope(scope);
     return { frozen: [first, first!.record, second, second!.record].every(Object.isFrozen),
       independent: first !== second && first!.record !== second!.record,
       mutation: Reflect.set(first!, 'active', false), methods: Object.keys(window.v2Journal).sort() };
   }, scope)).toEqual({ frozen: true, independent: true, mutation: false,
-    methods: ['acquire', 'claimSubmission', 'close', 'read', 'readResolution', 'readScope', 'saveSigned'].sort() });
+    methods: ['acquire', 'beginSigning', 'claimSubmission', 'close', 'discardDraft', 'read', 'readResolution', 'readScope', 'saveSigned'].sort() });
   expect(await call(a, 'read', [id])).toEqual({ value: original });
 });
 
@@ -235,21 +232,26 @@ for (const fault of ['abort', 'request-error'] as const) {
   });
 }
 
-test('an old tab closes on migration versionchange and v2 closes on a later upgrade', async ({ pages: [a, b] }) => {
-  await seed(a, { rows: [original] });
-  const old = await a.evaluateHandle(async () => {
-    const request = indexedDB.open(window.v2Name, 1);
+for (const version of [1, 2]) test(`old v${version} closes on upgrade and cannot reopen; v3 closes on a later upgrade`, async ({ pages: [a, b] }) => {
+  await seed(a, { version, rows: [original], owners: [{ scope, requestId: id, active: true }] });
+  const old = await a.evaluateHandle(async version => {
+    const request = indexedDB.open(window.v2Name, version);
     const db = await new Promise<IDBDatabase>(resolve => { request.onsuccess = () => resolve(request.result); });
     const state = { db, versions: [] as (number | null)[] };
     db.onversionchange = event => { state.versions.push(event.newVersion); db.close(); };
     return state;
-  });
+  }, version);
   try {
     expect(await open(b)).toEqual({ opened: true });
-    expect(await old.evaluate(state => state.versions)).toEqual([2]);
+    expect(await old.evaluate(state => state.versions)).toEqual([3]);
     expect(await call(b, 'readScope', [scope])).toEqual({ value: activeView });
+    expect(await a.evaluate(version => new Promise(resolve => {
+      const request = indexedDB.open(window.v2Name, version);
+      request.onerror = () => resolve(request.error?.name);
+      request.onsuccess = () => { request.result.close(); resolve('opened'); };
+    }), version)).toBe('VersionError');
     await a.evaluate(async () => {
-      const request = indexedDB.open(window.v2Name, 3);
+      const request = indexedDB.open(window.v2Name, 4);
       request.onupgradeneeded = () => request.transaction!.abort();
       await new Promise<void>(resolve => { request.onerror = () => resolve(); });
     });
@@ -286,6 +288,9 @@ test('real blocked migration rejects; releasing the blocker cannot migrate after
 
 test('late real successful open is closed after a blocked signal; higher versions fail closed', async ({ pages: [a] }) => {
   await seed(a, { version: 2, rows: [original], owners: [{ scope, requestId: id, active: true }] });
+  // Inject the signal on a same-version open, not an upgrade that must abort on a blocked signal.
+  expect(await open(a)).toEqual({ opened: true });
+  await call(a, 'close');
   expect(await a.evaluate(async () => {
     let closed = 0;
     let terminal: Promise<void> = Promise.resolve();
@@ -311,7 +316,7 @@ test('late real successful open is closed after a blocked signal; higher version
     return { error, closed };
   })).toEqual({ error: 'd1_journal_blocked', closed: 1 });
   await a.evaluate(async () => {
-    const request = indexedDB.open(window.v2Name, 3);
+    const request = indexedDB.open(window.v2Name, 4);
     await new Promise<void>((resolve, reject) => { request.onsuccess = () => { request.result.close(); resolve(); }; request.onerror = () => reject(request.error); });
   });
   const before = await snapshot(a);
@@ -343,9 +348,9 @@ test('resolved latest pointer admits one new owner across connections, retaining
     expect(await call(page, 'read', [id])).toEqual({ value: claimed });
     expect(await call(page, 'readResolution', [id])).toEqual({ value: evidence });
     expect(await call(page, 'read', [winner.requestId === rival ? third : rival])).toEqual({ value: null });
-    expect(await call(page, 'readScope', [scope])).toEqual({ value: { record: winner, active: true, resolution: null } });
+    expect(await call(page, 'readScope', [scope])).toEqual({ value: { record: winner, active: true, resolution: null, discardable: true } });
     expect(await call(page, 'acquire', [scope, id, intent])).toEqual({ value: { acquired: false, record: claimed } });
-    expect(await call(page, 'readScope', [scope])).toEqual({ value: { record: winner, active: true, resolution: null } });
+    expect(await call(page, 'readScope', [scope])).toEqual({ value: { record: winner, active: true, resolution: null, discardable: true } });
   }
 });
 
@@ -435,7 +440,181 @@ test('scope view uses one readonly transaction and never publishes a result befo
       return { view, reads, error, succeeded };
     } finally { journal.close(); }
   }, scope)).toEqual({ view: { record: claimed, active: false, resolution: evidence },
-    reads: [{ mode: 'readonly', names: ['donations', 'resolutions', 'scopes'] }], error: 'd1_journal_storage_error', succeeded: true });
+    reads: [{ mode: 'readonly', names: ['donations', 'drafts', 'resolutions', 'scopes'] }], error: 'd1_journal_storage_error', succeeded: true });
   expect(await open(a)).toEqual({ opened: true });
   expect(await call(a, 'readScope', [scope])).toEqual({ value: { record: claimed, active: false, resolution: evidence } });
+});
+
+// Coordinator/session run unchanged in Node; each adapter operation crosses into its tab's real IDB connection.
+const testDonor = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 91));
+const testContext = { config: { network: 'TESTNET' as const, pool_public_key: Keypair.fromRawEd25519Seed(Buffer.alloc(32, 92)).publicKey(),
+  namespace: id, donation_ttl_seconds: 300 as const }, donor: testDonor.publicKey(), incidentId: 'synthetic:expired:draft' };
+function coordinator(page: Page, hooks: { beforeSigning?: () => Promise<void>; wallet?: () => Promise<void>; } = {}) {
+  const clock = { time: 1800000000, requestId: id };
+  const calls = { uuid: 0, account: 0, wallet: 0, send: 0 };
+  const journal = new Proxy({}, { get: (_target, method: keyof DonationJournalV3) => async (...args: unknown[]) => {
+    if (method === 'beginSigning') await hooks.beforeSigning?.();
+    const result = await call(page, method, args);
+    if (result.error) throw Error(result.error);
+    return result.value;
+  } }) as DonationJournalV3;
+  const flow = createDonationFlow({ ...testContext, journal, uuid: () => { calls.uuid++; return clock.requestId; }, now: () => clock.time,
+    fetcher: (async (_url, init) => {
+      if (init?.method === 'POST') { calls.send++; throw Error('Unexpected submission'); }
+      calls.account++; return Response.json({ account_id: testContext.donor, sequence: '42' });
+    }) as typeof fetch,
+    signTransaction: async wire => {
+      calls.wallet++; await hooks.wallet?.();
+      const transaction = new Transaction(wire, Networks.TESTNET);
+      transaction.sign(testDonor);
+      return { signerAddress: testContext.donor, signedTxXdr: transaction.toXDR() };
+    },
+  });
+  return { flow, clock, calls };
+}
+function deferred() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+test('expired public-flow draft stays retained until explicit discard; stale sign and stale discard cannot touch a replacement', async ({ pages: [a, b], dbName }) => {
+  for (const tab of [a, b]) expect(await open(tab)).toEqual({ opened: true });
+  const reached = deferred(), proceed = deferred();
+  const f = coordinator(a), g = coordinator(b, { beforeSigning: async () => { reached.release(); await proceed.promise; } });
+  const old = await f.flow.prepare('1');
+  g.clock.time = old.session.snapshot.parameters.timebounds.maxTime + 1;
+  expect(await g.flow.prepare('9')).toEqual(old); // Reproduces the expired original pinning the scope.
+  expect(g.calls).toEqual({ uuid: 0, account: 0, wallet: 0, send: 0 });
+  const staleSign = g.flow.sign(old.session).then(() => 'signed', error => (error as Error).message);
+  try {
+    expect(await Promise.race([reached.promise.then(() => 'at fence'), staleSign])).toBe('at fence');
+    await f.flow.discard(old.session);
+    expect(f.calls).toEqual({ uuid: 1, account: 1, wallet: 0, send: 0 });
+    expect(await call(a, 'readScope', [old.session.scope])).toEqual({ value: null });
+    expect(await call(a, 'read', [id])).toEqual({ value: null });
+    await a.reload(); await load(a, dbName); expect(await open(a)).toEqual({ opened: true });
+    expect(await f.flow.recover()).toBeNull();
+    const { scope, snapshot } = old.session;
+    expect(await call(a, 'acquire', [scope, id, JSON.stringify(snapshot)])).toEqual({ error: 'd1_journal_discarded' });
+    expect(await call(a, 'saveSigned', [id, JSON.stringify(snapshot), signed])).toEqual({ error: 'd1_journal_not_found' });
+    f.clock.time = g.clock.time; f.clock.requestId = rival;
+    const fresh = await f.flow.prepare('9');
+    expect(fresh.session.requestId).toBe(rival);
+    expect(fresh.session.snapshot.transactionHash).not.toBe(snapshot.transactionHash);
+    expect(fresh.session.snapshot.intent.amount).toBe('9.0000000');
+    const before = await call(a, 'readScope', [scope]);
+    await expect(f.flow.discard(old.session)).rejects.toThrow(/^d1_journal_not_discardable$/);
+    proceed.release();
+    expect(await staleSign).toBe('d1_session_storage_error');
+    expect(await call(b, 'readScope', [scope])).toEqual(before);
+    expect(await call(b, 'read', [rival])).toEqual({ value: { scope, requestId: rival, intent: JSON.stringify(fresh.session.snapshot), state: 'intent' } });
+    expect(await call(b, 'readResolution', [rival])).toEqual({ value: null });
+    expect(f.calls).toEqual({ uuid: 2, account: 2, wallet: 0, send: 0 });
+    expect(g.calls).toEqual({ uuid: 0, account: 0, wallet: 0, send: 0 });
+  } finally { proceed.release(); await staleSign; }
+});
+
+for (const interrupted of [false, true]) {
+  test(`signing wins before wallet entry and ${interrupted ? 'interruption' : 'exact signed/claimed bytes'} remain nondiscardable on reload`, async ({ pages: [a, b], dbName }) => {
+    for (const tab of [a, b]) expect(await open(tab)).toEqual({ opened: true });
+    const entered = deferred(), finish = deferred();
+    const f = coordinator(a, { wallet: async () => { entered.release(); await finish.promise; if (interrupted) throw Error('ambiguous callback'); } });
+    const g = coordinator(b);
+    const original = await f.flow.prepare('2'), { scope, snapshot } = original.session;
+    const pending = f.flow.sign(original.session).then(result => result, error => (error as Error).message);
+    await entered.promise;
+    async function refusal() {
+      const [row, hold, history] = await Promise.all([call(b, 'read', [id]), call(b, 'readScope', [scope]), call(b, 'readResolution', [id])]);
+      await expect(g.flow.discard(original.session)).rejects.toThrow(/^d1_journal_not_discardable$/);
+      expect(await call(b, 'read', [id])).toEqual(row);
+      expect(await call(b, 'readScope', [scope])).toEqual(hold);
+      expect(await call(b, 'readResolution', [id])).toEqual(history);
+      expect(g.calls).toEqual({ uuid: 0, account: 0, wallet: 0, send: 0 });
+    }
+    try { await refusal(); } finally { finish.release(); await pending; }
+    const result = await pending;
+    if (interrupted) expect(result).toBe('d1_wallet_error');
+    else expect(result).toMatchObject({ state: 'signed' });
+    await b.reload(); await load(b, dbName); expect(await open(b)).toEqual({ opened: true });
+    const recovered = await g.flow.recover();
+    expect(recovered?.session).toEqual(interrupted ? original.session : result);
+    expect(recovered).not.toHaveProperty('discardable', true);
+    await refusal();
+    if (!interrupted) {
+      const row = (await call(b, 'read', [id])).value as DonationJournalRecord;
+      if (row.state !== 'signed') throw Error('expected exact saved signature');
+      expect(row.intent).toBe(JSON.stringify(snapshot));
+      expect(await call(b, 'claimSubmission', [id, row.signed])).toEqual({ value: { claimed: true, record: { ...row, state: 'submission_claimed' } } });
+      await refusal();
+    }
+  });
+}
+
+test('discard restores the exact resolved predecessor, preserves other profiles, and refuses ambiguous v2 drafts', async ({ pages: [a, b] }) => {
+  const legacy = { ...original, scope: 'other-profile', requestId: third };
+  const older = { ...claimed, requestId: 'abcdef04-2345-6789-abcd-0123456789ab', intent: 'older intent', signed: 'older signed' };
+  const olderEvidence = 'older evidence';
+  await seed(a, { version: 2, rows: [claimed, legacy, older], owners: [{ scope, requestId: id, active: false },
+    { scope: legacy.scope, requestId: third, active: true }], resolutions: [{ requestId: id, evidence }, { requestId: older.requestId, evidence: olderEvidence }] });
+  for (const tab of [a, b]) expect(await open(tab)).toEqual({ opened: true });
+  const historical = { value: { record: claimed, active: false, resolution: evidence } };
+  const other = { value: { record: legacy, active: true, resolution: null } };
+  expect(await call(b, 'discardDraft', [legacy.scope, third, intent])).toEqual({ error: 'd1_journal_not_discardable' });
+  expect(await call(b, 'readScope', [legacy.scope])).toEqual(other);
+  expect(await call(b, 'read', [third])).toEqual({ value: legacy });
+  expect(await call(b, 'readResolution', [third])).toEqual({ value: null });
+  expect(await call(b, 'readScope', [scope])).toEqual(historical);
+  const next = { ...original, requestId: rival, intent: 'new draft' };
+  expect(await call(a, 'acquire', [scope, rival, next.intent])).toEqual({ value: { acquired: true, record: next } });
+  const hold = await call(b, 'readScope', [scope]);
+  expect(await call(a, 'discardDraft', [scope, rival, next.intent + ' '])).toEqual({ error: 'd1_journal_not_discardable' });
+  expect(await call(b, 'readScope', [scope])).toEqual(hold);
+  expect(await call(b, 'read', [rival])).toEqual({ value: next });
+  expect(await call(b, 'readResolution', [id])).toEqual({ value: evidence });
+  expect(await call(b, 'discardDraft', [scope, rival, next.intent])).toEqual({ value: undefined });
+  expect(await call(a, 'readScope', [scope])).toEqual(historical);
+  expect(await call(a, 'read', [id])).toEqual({ value: claimed });
+  expect(await call(a, 'readResolution', [id])).toEqual({ value: evidence });
+  expect(await call(a, 'read', [older.requestId])).toEqual({ value: older });
+  expect(await call(a, 'readResolution', [older.requestId])).toEqual({ value: olderEvidence });
+  expect(await call(a, 'readScope', [legacy.scope])).toEqual(other);
+  expect(await call(a, 'read', [rival])).toEqual({ value: null });
+});
+
+test('aborting a discard after tentative writes restores exact draft and active hold', async ({ pages: [a, b] }) => {
+  expect(await open(b)).toEqual({ opened: true });
+  expect(await call(b, 'acquire', [scope, id, intent])).toEqual({ value: { acquired: true, record: original } });
+  const before = await call(b, 'readScope', [scope]);
+  expect(await a.evaluate(async ({ scope, id, intent }) => {
+    let wrote = false;
+    const factory = { open(name: string, version?: number) {
+      const request = indexedDB.open(name, version);
+      request.addEventListener('success', () => {
+        const db = request.result, transaction = db.transaction.bind(db);
+        db.transaction = (...args) => {
+          const tx = transaction(...args), objectStore = tx.objectStore.bind(tx);
+          tx.objectStore = name => {
+            const store = objectStore(name), deleteRow = store.delete.bind(store);
+            if (name === 'scopes') store.delete = key => {
+              const deletion = deleteRow(key);
+              deletion.addEventListener('success', () => { wrote = true; tx.abort(); });
+              return deletion;
+            };
+            return store;
+          };
+          return tx;
+        };
+      });
+      return request;
+    } } as IDBFactory;
+    const journal = await window.v2Module.openDonationJournal(factory, window.v2Name);
+    try { await journal.discardDraft(scope, id, intent); return { wrote }; }
+    catch (error) { return { wrote, error: (error as Error).message }; }
+    finally { journal.close(); }
+  }, { scope, id, intent })).toEqual({ wrote: true, error: 'd1_journal_storage_error' });
+  expect(await call(b, 'readScope', [scope])).toEqual(before);
+  expect(await call(b, 'read', [id])).toEqual({ value: original });
+  expect(await call(b, 'readResolution', [id])).toEqual({ value: null });
+  expect(await call(b, 'discardDraft', [scope, id, intent])).toEqual({ value: undefined });
 });

@@ -36,7 +36,7 @@ function view() {
 }
 function props(): ComponentProps<typeof View> {
   return { config, recovery: null, amount: '1.0000001', busy: false, status: 'ready', error: '', t,
-    onAmountChange() {}, onPrepare() {}, onSign() {}, onSend() {}, onCheck() {}, onRecover() {} };
+    onAmountChange() {}, onPrepare() {}, onSign() {}, onSend() {}, onCheck() {}, onRecover() {}, onDiscard() {} };
 }
 
 test('donation form has visible amount label, named semantic form and separate exact-amount review actions', () => {

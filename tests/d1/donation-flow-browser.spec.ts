@@ -17,6 +17,7 @@ export const config = { network: 'TESTNET', pool_public_key: 'synthetic-pool', n
 export const probe = { calls: { prepare: 0, sign: 0, send: 0, check: 0, wallet: 0, vote: 0 },
   hold: '', pending: 0, completed: 0, disposed: [], voteResults: [], configProfiles: [],
   statusCalls: [], statusMode: 'available', cached: false, mutations: 0, recoveries: 0, layouts: [],
+  legacy: false, discards: [],
   release() {}, render() {}, renderPanel() {}, renderSection() {}, unmount() {} };
 const sessions = new Map();
 async function gate(action) {
@@ -33,7 +34,8 @@ export const readD1PublicConfig = async (_signal, _fetcher, _timeout, profile = 
 };
 export const openDonationJournal = async () => ({ close() {} });
 export function donationRecovery(session, evidence = null) {
-  return { session, evidence, repeatBlocked: true, deadline: evidence ? '2027-01-15T08:05:00Z' : null };
+  return { session, evidence, repeatBlocked: true, discardable: session.state === 'intent' && session.isNewDraft,
+    deadline: evidence ? '2027-01-15T08:05:00Z' : null };
 }
 function evidenceFor(session) {
   const { intent, transactionHash } = session.snapshot;
@@ -67,10 +69,15 @@ export function createDonationFlow({ incidentId, config, donor: currentDonor }) 
     },
     async prepare(amount) {
       probe.calls.prepare++; await gate('prepare'); probe.mutations++;
-      const session = { state: 'intent', scope: incidentId, requestId: 'render-only-id', snapshot: {
+      const session = { state: 'intent', isNewDraft: !probe.legacy, scope: incidentId, requestId: 'render-only-id', snapshot: {
         intent: { config, donor: currentDonor, incident_id: incidentId, request_id: 'render-only-id', asset: { type: 'native' }, amount },
         transactionHash: 'a'.repeat(64), unsignedXdr: 'render-only-unsigned' } };
       sessions.set(scope, session); probe.completed++; return donationRecovery(session);
+    },
+    async discard(session) {
+      if (sessions.get(scope) !== session || !session.isNewDraft || session.state !== 'intent') throw Error('d1_journal_not_discardable');
+      probe.discards.push(config.namespace); await gate('discard'); probe.mutations++;
+      sessions.delete(scope);
     },
     async sign(session) {
       probe.calls.sign++; await gate('sign'); probe.mutations++;
@@ -169,7 +176,7 @@ type Probe = {
   hold: string; pending: number; completed: number; disposed: string[]; configProfiles: string[];
   voteResults: unknown[]; release(): void; render(incidentId: string): void; unmount(): void;
   statusCalls: { profile: string; operationId: string; transactionHash: string; donor: string; aborted: boolean }[];
-  statusMode: string; cached: boolean; mutations: number; recoveries: number;
+  statusMode: string; cached: boolean; mutations: number; recoveries: number; legacy: boolean; discards: string[];
   renderPanel(wallet: string, incidentId: string, profile: string): void;
   renderSection(wallet: string, incidentId: string): void;
   layouts: { wallet: string; incidentId: string; aborted: boolean[]; snapshotVisible: boolean; originalVisible: boolean }[];
@@ -341,6 +348,40 @@ test('late B configuration cannot repaint an unmounted donor view', async ({ pag
   await expect.poll(() => page.evaluate(() => (window as BrowserWindow).donorProbe.pending)).toBe(0);
   await expect(page.locator('#root')).toBeEmpty();
   expect(await calls(page)).toEqual({ prepare: 0, sign: 0, send: 0, check: 0, wallet: 1, vote: 0 });
+});
+
+test('discard is explicit, busy-locked and only shown for the eligible draft in the selected profile', async ({ pages: [page] }) => {
+  await connect(page);
+  const discard = page.getByRole('button', { name: 'd1_discard_draft', exact: true });
+  const prepare = page.getByRole('button', { name: 'd1_prepare', exact: true });
+  const a = page.getByRole('radio', { name: 'd1_profile_a', exact: true });
+  const b = page.getByRole('radio', { name: 'd1_profile_b', exact: true });
+  await expect(discard).toHaveCount(0);
+  await prepare.click();
+  await expect(discard).toBeVisible();
+  await b.check();
+  await expect(prepare).toBeEnabled(); await expect(discard).toHaveCount(0);
+  await page.evaluate(() => { (window as BrowserWindow).donorProbe.legacy = true; });
+  await page.getByLabel('amount_aria', { exact: false }).fill('7');
+  await prepare.click();
+  await expect(page.getByRole('button', { name: 'd1_sign:7', exact: true })).toBeVisible();
+  await expect(discard).toHaveCount(0);
+  await a.check(); await expect(discard).toBeEnabled();
+  await hold(page, 'discard');
+  const before = await calls(page);
+  await discard.click();
+  await expect(discard).toBeDisabled(); await expect(a).toBeDisabled(); await expect(b).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'd1_sign:5', exact: true })).toBeDisabled();
+  expect(await page.evaluate(() => (window as BrowserWindow).donorProbe.discards)).toEqual(['synthetic-namespace']);
+  await release(page);
+  await expect(prepare).toBeEnabled(); await expect(discard).toHaveCount(0);
+  expect(await calls(page)).toEqual(before);
+  await b.check();
+  await expect(page.getByRole('button', { name: 'd1_sign:7', exact: true })).toBeVisible();
+  await expect(discard).toHaveCount(0);
+  await page.getByRole('button', { name: 'd1_sign:7', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'd1_send:7', exact: true })).toBeVisible();
+  await expect(discard).toHaveCount(0);
 });
 
 async function claimedOriginal(page: Page, profile = 'A') {

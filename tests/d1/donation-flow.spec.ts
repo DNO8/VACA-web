@@ -3,7 +3,7 @@ import { Keypair, Networks, Transaction, xdr } from '@stellar/stellar-sdk';
 import { createDonationFlow } from '../../src/lib/d1/donation-flow';
 import { readDonationAccount } from '../../src/lib/d1/donation-account';
 import { recoverDonation } from '../../src/lib/d1/donation-recovery';
-import type { DonationJournalV2, DonationJournalRecord, DonationJournalScope } from '../../src/lib/d1/donation-journal';
+import type { DonationJournalV3, DonationJournalRecord, DonationJournalScope } from '../../src/lib/d1/donation-journal';
 
 // Synthetic fixtures only. This adapter exercises orchestration, not browser IDB atomicity.
 const donor = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 71));
@@ -11,20 +11,28 @@ const pool = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 72));
 const id = '11111111-2222-3333-4444-555555555555';
 const config = { network: 'TESTNET' as const, pool_public_key: pool.publicKey(), namespace: id, donation_ttl_seconds: 300 as const };
 const context = { config, donor: donor.publicKey(), incidentId: 'full:incident:identity' };
-class Journal implements DonationJournalV2 {
+class Journal implements DonationJournalV3 {
   private record: DonationJournalRecord | null = null;
+  private discardable = false;
   private resolution: string | null = null;
   mutations = 0;
   async acquire(scope: string, requestId: string, intent: string) {
     if (this.record) return { acquired: false, record: this.record };
     this.mutations++;
     this.record = { scope, requestId, intent, state: 'intent' };
+    this.discardable = true;
     return { acquired: true, record: this.record };
   }
   async read(requestId: string) { return this.record?.requestId === requestId ? this.record : null; }
   async readScope(scope: string): Promise<DonationJournalScope | null> {
-    return this.record?.scope === scope ? { record: this.record, active: this.resolution === null, resolution: this.resolution } : null;
+    return this.record?.scope === scope ? { record: this.record, active: this.resolution === null, resolution: this.resolution,
+      ...(this.discardable ? { discardable: true as const } : {}) } : null;
   }
+  async beginSigning(scope: string, requestId: string, expectedIntent: string) {
+    if (this.record?.scope !== scope || this.record.requestId !== requestId || this.record.intent !== expectedIntent) throw Error('guard');
+    this.discardable = false;
+  }
+  async discardDraft(): Promise<never> { throw Error('real discard arbitration is tested in IndexedDB'); }
   async readResolution() { return this.resolution; }
   async saveSigned(requestId: string, intent: string, signed: string): Promise<DonationJournalRecord> {
     if (!this.record || this.record.requestId !== requestId || this.record.intent !== intent) throw Error('guard');
@@ -59,7 +67,9 @@ function fixture(journal = new Journal(), acknowledged = false) {
     }) as typeof fetch,
     signTransaction: async (wire, options) => {
       calls.sign++; expect(options).toEqual({ address: donor.publicKey(), networkPassphrase: Networks.TESTNET });
-      expect((await recoverDonation(journal, context))?.session.state).toBe('intent');
+      const current = await recoverDonation(journal, context);
+      expect(current?.session.state).toBe('intent');
+      expect(current).not.toHaveProperty('discardable');
       const tx = new Transaction(wire, Networks.TESTNET); tx.sign(donor);
       return { signerAddress: donor.publicKey(), signedTxXdr: ' \n' + tx.toXDR() + '\n ' };
     },
@@ -73,6 +83,7 @@ test('first native payment prepares durably, signs explicitly and POSTs exact re
   const prepared = await f.flow.prepare('1.0000001');
   expect(prepared.session.snapshot.intent).toEqual({ config, request_id: id, donor: donor.publicKey(), incident_id: context.incidentId, asset: { type: 'native' }, amount: '1.0000001' });
   expect(prepared.repeatBlocked).toBe(true);
+  expect(prepared.discardable).toBe(true);
   expect(f.calls).toEqual({ uuid: 1, account: 1, sign: 0, send: 0 });
   const signed = await f.flow.sign(prepared.session);
   expect(signed.state).toBe('signed');

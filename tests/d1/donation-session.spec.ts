@@ -44,6 +44,9 @@ class Journal implements DonationJournal {
     return { acquired: true, record: this.stored };
   }
   async read(requestId: string) { this.reads.push(requestId); return this.stored; }
+  async beginSigning(scope: string, requestId: string, expectedIntent: string) {
+    if (this.stored?.scope !== scope || this.stored.requestId !== requestId || this.stored.intent !== expectedIntent) throw Error('guard');
+  }
   async saveSigned(requestId: string, expectedIntent: string, signed: string): Promise<DonationJournalRecord> {
     this.saves.push([requestId, expectedIntent, signed]);
     await this.beforeSave();

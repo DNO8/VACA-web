@@ -17,6 +17,7 @@ export type DonationJournalScope = Readonly<{
   record: DonationJournalRecord;
   active: boolean;
   resolution: string | null;
+  discardable?: true;
 }>;
 export interface DonationJournalV2 extends DonationJournal {
   /** One consistent readonly snapshot; null only when scope and history are absent. */
@@ -24,10 +25,18 @@ export interface DonationJournalV2 extends DonationJournal {
   /** Opaque retained evidence, not authentication or settlement authority. */
   readResolution(requestId: string): Promise<string | null>;
 }
+export interface DonationJournalV3 extends DonationJournalV2 {
+  /** Consume unsigned proof durably before calling a wallet. Never restore it after failure. */
+  beginSigning(scope: string, requestId: string, expectedIntent: string): Promise<void>;
+  discardDraft(scope: string, requestId: string, expectedIntent: string): Promise<void>;
+}
 const storeName = 'donations';
 const scopeStore = 'scopes';
 const resolutionStore = 'resolutions';
-const journalStores = [storeName, scopeStore, resolutionStore];
+const draftStore = 'drafts';
+const v2Stores = [storeName, scopeStore, resolutionStore];
+const journalStores = [...v2Stores, draftStore];
+const journalVersion = 3;
 const maxPayload = 1048576;
 class JournalError extends Error {
   constructor(code: string) { super(`d1_journal_${code}`); }
@@ -81,19 +90,19 @@ function resolution(value: unknown, requestId: string): string | null {
   check(uuid(data.requestId) && data.requestId === requestId && text(data.evidence, maxPayload), 'invalid_record');
   return data.evidence;
 }
-function schema(tx: IDBTransaction, version: 1 | 2) {
-  const names = version === 1 ? [storeName] : journalStores;
+function schema(tx: IDBTransaction, version: 1 | 2 | typeof journalVersion) {
+  const names = version === 1 ? [storeName] : version === 2 ? v2Stores : journalStores;
   check(tx.db.objectStoreNames.length === names.length && names.every(name => tx.db.objectStoreNames.contains(name)), 'open_failed');
   const store = tx.objectStore(storeName);
   check(store.keyPath === 'requestId' && !store.autoIncrement && store.indexNames.length === 1, 'open_failed');
   const index = store.index('scope');
   check(index.keyPath === 'scope' && index.unique === (version === 1) && !index.multiEntry, 'open_failed');
-  if (version === 2) for (const name of [scopeStore, resolutionStore]) {
+  for (const name of names) if (name !== storeName) {
     const store = tx.objectStore(name);
     check(store.keyPath === (name === scopeStore ? 'scope' : 'requestId') && !store.autoIncrement && store.indexNames.length === 0, 'open_failed');
   }
 }
-function connection(db: IDBDatabase): DonationJournalV2 {
+function connection(db: IDBDatabase): DonationJournalV3 {
   let closed = false;
   const close = () => { closed = true; db.close(); };
   db.onversionchange = close;
@@ -132,18 +141,43 @@ function connection(db: IDBDatabase): DonationJournalV2 {
   function byResolution(tx: IDBTransaction, watch: Watch, requestId: string, next: (value: string | null) => void) {
     watch(tx.objectStore(resolutionStore).get(requestId), value => next(resolution(value, requestId)));
   }
-  function byScope(tx: IDBTransaction, watch: Watch, scope: string, next: (value: DonationJournalScope | null) => void) {
+  // Undefined = no proof (including legacy and interrupted signing); null = no predecessor.
+  function byDraft(tx: IDBTransaction, watch: Watch, requestId: string,
+    next: (previous: string | null | 'discarded' | undefined) => void) {
+    watch(tx.objectStore(draftStore).get(requestId), value => {
+      if (value === undefined) { next(undefined); return; }
+      const data = envelope(value, ['requestId', 'previous']);
+      const previous = data.previous;
+      check(data.requestId === requestId && (previous === null || previous === 'discarded' || (uuid(previous) && previous !== requestId)), 'invalid_record');
+      next(previous);
+    });
+  }
+  function byScope(tx: IDBTransaction, watch: Watch, scope: string,
+    next: (value: DonationJournalScope | null, previous?: string | null) => void) {
     watch(tx.objectStore(scopeStore).get(scope), value => {
       const owner = value === undefined ? null : ownership(value);
       check(!owner || owner.scope === scope, 'invalid_record');
       let view: DonationJournalScope | null = null;
+      let hasHistory = false;
       // Validate history too: a forged latest pointer cannot hide an unresolved predecessor.
       const cursor = tx.objectStore(storeName).index('scope').openCursor(scope);
       watch(cursor, value => {
         const entry = value as IDBCursorWithValue | null;
         if (!entry) {
           check(!owner || view, 'invalid_record');
-          next(view);
+          if (!view) { next(null); return; }
+          const current = view;
+          byDraft(tx, watch, current.record.requestId, previous => {
+            if (previous === undefined) { next(current); return; }
+            check(previous !== 'discarded' && current.active && current.record.state === 'intent' && hasHistory === (previous !== null), 'invalid_record');
+            const discardable = Object.freeze({ ...current, discardable: true } as const);
+            if (previous === null) next(discardable, null);
+            else byId(tx.objectStore(storeName), watch, previous, predecessor => {
+              // The cursor already validated the resolved history and each resolution's bytes.
+              check(predecessor?.scope === scope && predecessor.state === 'submission_claimed', 'invalid_record');
+              next(discardable, previous);
+            });
+          });
           return;
         }
         const retained = record(entry.value);
@@ -153,6 +187,7 @@ function connection(db: IDBDatabase): DonationJournalV2 {
           if (latest && owner.active) check(evidence === null, 'invalid_record');
           else check(retained.state === 'submission_claimed' && evidence !== null, 'invalid_record');
           if (latest) view = Object.freeze({ record: retained, active: owner.active, resolution: evidence });
+          else hasHistory = true;
           entry.continue();
         });
       });
@@ -172,10 +207,15 @@ function connection(db: IDBDatabase): DonationJournalV2 {
             }
             byResolution(tx, watch, requestId, evidence => {
               check(evidence === null, 'invalid_record');
-              const retained = record({ scope, requestId, intent, state: 'intent' });
-              store.add(retained);
-              tx.objectStore(scopeStore).put(ownership({ scope, requestId, active: true }));
-              finish(Object.freeze({ acquired: true, record: retained }));
+              byDraft(tx, watch, requestId, previous => {
+                check(previous !== 'discarded', 'discarded');
+                check(previous === undefined, 'invalid_record');
+                const retained = record({ scope, requestId, intent, state: 'intent' });
+                store.add(retained);
+                tx.objectStore(scopeStore).put(ownership({ scope, requestId, active: true }));
+                tx.objectStore(draftStore).add({ requestId, previous: view?.record.requestId ?? null });
+                finish(Object.freeze({ acquired: true, record: retained }));
+              });
             });
           });
         });
@@ -202,9 +242,33 @@ function connection(db: IDBDatabase): DonationJournalV2 {
         });
       }, journalStores);
     },
+    async beginSigning(scope: string, requestId: string, expectedIntent: string) {
+      check(text(scope, 4096) && uuid(requestId) && text(expectedIntent, maxPayload), 'invalid_argument');
+      return run<void>('readwrite', (_store, watch, finish, tx) => {
+        byScope(tx, watch, scope, view => {
+          check(view?.active && view.record.requestId === requestId && view.record.intent === expectedIntent && view.record.state === 'intent', 'guard_mismatch');
+          if (view.discardable) tx.objectStore(draftStore).delete(requestId);
+          finish(undefined);
+        });
+      }, journalStores);
+    },
+    async discardDraft(scope: string, requestId: string, expectedIntent: string) {
+      check(text(scope, 4096) && uuid(requestId) && text(expectedIntent, maxPayload), 'invalid_argument');
+      return run<void>('readwrite', (store, watch, finish, tx) => {
+        byScope(tx, watch, scope, (view, previous) => {
+          check(previous !== undefined && view?.discardable && view.record.requestId === requestId && view.record.intent === expectedIntent, 'not_discardable');
+          store.delete(requestId);
+          tx.objectStore(draftStore).put({ requestId, previous: 'discarded' });
+          const owners = tx.objectStore(scopeStore);
+          if (previous === null) owners.delete(scope);
+          else owners.put(ownership({ scope, requestId: previous, active: false }));
+          finish(undefined);
+        });
+      }, journalStores);
+    },
     async saveSigned(requestId: string, expectedIntent: string, signed: string) {
       check(uuid(requestId) && text(expectedIntent, maxPayload) && text(signed, maxPayload), 'invalid_argument');
-      return run<DonationJournalRecord>('readwrite', (store, watch, finish) => {
+      return run<DonationJournalRecord>('readwrite', (store, watch, finish, tx) => {
         byId(store, watch, requestId, retained => {
           check(retained, 'not_found');
           check(retained.intent === expectedIntent, 'guard_mismatch');
@@ -213,11 +277,13 @@ function connection(db: IDBDatabase): DonationJournalV2 {
             finish(retained); // Idempotency never downgrades a claimed record.
           } else {
             const updated = record({ ...retained, state: 'signed', signed });
+            // Preserve direct saveSigned callers without leaving unsigned proof on a signed record.
+            tx.objectStore(draftStore).delete(requestId);
             store.put(updated);
             finish(updated);
           }
         });
-      });
+      }, [storeName, draftStore]);
     },
     async claimSubmission(requestId: string, expectedSigned: string) {
       check(uuid(requestId) && text(expectedSigned, maxPayload), 'invalid_argument');
@@ -236,15 +302,15 @@ function connection(db: IDBDatabase): DonationJournalV2 {
     close,
   });
 }
-/** Persistent v2 with atomic, byte-preserving v1 migration. No resolution writer or transmission. */
-export async function openDonationJournal(factory: IDBFactory, name: string): Promise<DonationJournalV2> {
+/** Byte-preserving legacy upgrade. The version boundary excludes old clients lacking the wallet fence. */
+export async function openDonationJournal(factory: IDBFactory, name: string): Promise<DonationJournalV3> {
   check(text(name, 256), 'invalid_argument');
   check(factory && typeof factory.open === 'function', 'unavailable');
   return new Promise((resolve, reject) => {
     let failed = false;
     const fail = (code: string) => { failed = true; reject(new JournalError(code)); };
     let request: IDBOpenDBRequest;
-    try { request = factory.open(name, 2); } catch { fail('open_failed'); return; }
+    try { request = factory.open(name, journalVersion); } catch { fail('open_failed'); return; }
     request.onblocked = () => fail('blocked');
     request.onerror = () => fail('open_failed');
     request.onupgradeneeded = event => {
@@ -252,8 +318,11 @@ export async function openDonationJournal(factory: IDBFactory, name: string): Pr
       if (failed) { tx.abort(); return; }
       try {
         const db = request.result;
-        check(db.version === 2 && (event.oldVersion === 0 || event.oldVersion === 1), 'open_failed');
-        if (event.oldVersion === 1) schema(tx, 1);
+        check(db.version === journalVersion && event.oldVersion < journalVersion, 'open_failed');
+        if (event.oldVersion === 1 || event.oldVersion === 2) schema(tx, event.oldVersion);
+        // Never derive unsigned proof from legacy rows, even when their state is intent.
+        db.createObjectStore(draftStore, { keyPath: 'requestId' });
+        if (event.oldVersion === 2) return;
         const store = event.oldVersion === 0 ? db.createObjectStore(storeName, { keyPath: 'requestId' }) : tx.objectStore(storeName);
         const owners = db.createObjectStore(scopeStore, { keyPath: 'scope' });
         db.createObjectStore(resolutionStore, { keyPath: 'requestId' });
@@ -279,8 +348,8 @@ export async function openDonationJournal(factory: IDBFactory, name: string): Pr
       const db = request.result;
       if (failed) { db.close(); return; }
       try {
-        check(db.version === 2, 'open_failed');
-        schema(db.transaction(journalStores, 'readonly'), 2);
+        check(db.version === journalVersion, 'open_failed');
+        schema(db.transaction(journalStores, 'readonly'), journalVersion);
         resolve(connection(db));
       } catch { db.close(); fail('open_failed'); }
     };

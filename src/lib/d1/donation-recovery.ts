@@ -13,12 +13,13 @@ export type DonationRecovery = Readonly<{
   deadline: string | null;
   /** No accepted active-beneficiary-CB resolver exists. Observation cannot clear this. */
   repeatBlocked: true;
+  discardable?: true;
 }>;
 export function validateDonationScope(value: DonationScope): DonationScope {
   return Object.freeze({ config: validateD1Config(value.config), donor: receiptAccount(value.donor), incidentId: receiptIncident(value.incidentId) });
 }
 /** Journal's documented scope format excludes amount/asset; acquireDonation remains the only writer. */
-function scopeKey(context: DonationScope): string {
+export function scopeKey(context: DonationScope): string {
   return JSON.stringify([context.config.network, context.config.pool_public_key, context.config.namespace, context.donor, context.incidentId]);
 }
 export function donationRecovery(session: DonationSession, cached: unknown = null): DonationRecovery {
@@ -35,7 +36,8 @@ export async function recoverDonation(journal: DonationJournalV2, input: Donatio
   const context = validateDonationScope(input), scope = scopeKey(context);
   const raw = await journal.readScope(scope);
   if (raw === null) return null;
-  const view = receiptRecord(raw, ['record', 'active', 'resolution']);
+  const hasDiscardable = Object.hasOwn(raw, 'discardable');
+  const view = receiptRecord(raw, ['record', 'active', 'resolution', ...(hasDiscardable ? ['discardable'] : [])]);
   if (typeof view.active !== 'boolean' || (view.resolution !== null && (typeof view.resolution !== 'string' || view.resolution.length > 1048576))) throw new Error('d1_recovery_invalid_scope');
   const state = Object.getOwnPropertyDescriptor(view.record, 'state')?.value;
   const record = receiptRecord(view.record, ['scope', 'requestId', 'intent', 'state', ...(state === 'intent' ? [] : ['signed'])]);
@@ -48,6 +50,8 @@ export async function recoverDonation(journal: DonationJournalV2, input: Donatio
   if (record.intent !== JSON.stringify(unsigned) ||
     (state !== 'intent' && (record.signed !== JSON.stringify(session.snapshot) || session.state === 'intent')) ||
     (state === 'submission_claimed' && session.state !== 'submission_claimed') ||
-    (view.active ? view.resolution !== null : view.resolution === null)) throw new Error('d1_recovery_invalid_scope');
-  return donationRecovery(session, view.resolution === null ? null : JSON.parse(view.resolution as string));
+    (view.active ? view.resolution !== null : view.resolution === null) ||
+    (hasDiscardable && (view.discardable !== true || !view.active || state !== 'intent'))) throw new Error('d1_recovery_invalid_scope');
+  const recovery = donationRecovery(session, view.resolution === null ? null : JSON.parse(view.resolution as string));
+  return hasDiscardable && session.state === 'intent' ? Object.freeze({ ...recovery, discardable: true }) : recovery;
 }

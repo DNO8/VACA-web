@@ -1,5 +1,5 @@
 import { Networks } from '@stellar/stellar-sdk';
-import type { DonationJournal } from './donation-journal';
+import type { DonationJournal, DonationJournalV3 } from './donation-journal';
 import { buildDonationTransaction, validateDonationIntent, validateSignedDonation, type DonationIntent, type DonationTransaction, type SignedDonation } from './donation-transaction';
 import { receiptRecord } from './receipt-context';
 
@@ -76,11 +76,13 @@ export async function readDonation(journal: DonationJournal, expectedIntent: unk
 }
 
 /** Explicit one-shot wallet invocation only; no submission, retry, renewal or claim. */
-export async function signDonation(journal: DonationJournal, expectedIntent: unknown, signTransaction: SignDonationTransaction): Promise<DonationSession> {
+export async function signDonation(journal: DonationJournal & Pick<DonationJournalV3, 'beginSigning'>, expectedIntent: unknown, signTransaction: SignDonationTransaction): Promise<DonationSession> {
   const current = await readDonation(journal, expectedIntent);
   check(current, 'not_found');
   if (current.state !== 'intent') return current;
   const unsignedBytes = JSON.stringify(current.snapshot);
+  // Wait for the committed fence before the wallet; the transaction never spans the prompt.
+  await storage(() => journal.beginSigning(current.scope, current.requestId, unsignedBytes));
   let response: unknown;
   try {
     response = await signTransaction(current.snapshot.unsignedXdr, {

@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 import { Keypair, Networks, Transaction, xdr } from '@stellar/stellar-sdk';
-import type { DonationJournal, DonationJournalRecord } from '../../src/lib/d1/donation-journal';
+import type { DonationJournal, DonationJournalV3, DonationJournalRecord } from '../../src/lib/d1/donation-journal';
 import { buildDonationTransaction } from '../../src/lib/d1/donation-transaction';
 import { acquireDonation, readDonation, signDonation } from '../../src/lib/d1/donation-session';
 
@@ -22,13 +22,16 @@ function response(unsigned: string) {
 }
 function fixture() {
   let stored: DonationJournalRecord | null = null, saves = 0, claims = 0;
-  const journal: DonationJournal = {
+  const journal: DonationJournal & Pick<DonationJournalV3, 'beginSigning'> = {
     async acquire(scope, requestId, bytes) {
       const acquired = stored === null;
       stored ??= { scope, requestId, intent: bytes, state: 'intent' };
       return { acquired, record: stored };
     },
     async read() { return stored; },
+    async beginSigning(scope, requestId, expected) {
+      expect(stored).toMatchObject({ scope, requestId, intent: expected, state: 'intent' });
+    },
     async saveSigned(requestId, expected, signed) {
       saves++; expect(stored?.requestId).toBe(requestId); expect(stored?.intent).toBe(expected);
       stored = { ...stored!, state: 'signed', signed }; return stored;

@@ -1,12 +1,12 @@
 # First D1 donation and original-payment recovery
 
-**Donar now uses the existing D1 helpers on Stellar Testnet, not the legacy demo pool.** Prepare, sign, send and check are separate user actions. A pool payment is not beneficiary delivery or financial settlement.
+**D1 donations use Stellar Testnet, not the legacy demo pool.** Prepare, discard, sign, send and check are separate user actions. A pool payment is not beneficiary delivery or financial settlement.
 
 ## Quick path
 
 1. Open a promoted incident and choose the explicit [D1 profile](d1-b-client-profile.md): **A · original (default)** or **B · video-auto (separate pool)**. Connect the existing Freighter wallet. It must have an existing funded Testnet account; this flow never funds accounts. Configuration and the donation use the same selected profile.
 2. Enter positive native XLM using a decimal point and at most seven decimal places. Select **Prepare or recover original**. Preparation reads the fixed Testnet account sequence and saves the original before any signature.
-3. Review the retained exact amount, configured pool, full incident, namespace, donor, request UUID and original transaction hash. Select **Sign exactly … XLM**. Signing does not send.
+3. Review the exact retained amount, pool and original identifiers. Select **Sign exactly … XLM** to sign without sending, or **Discard draft** (**Descartar borrador**) if the draft is eligible. Discard works even after expiry. It does not start another preparation; select **Prepare or recover original** explicitly to prepare again.
 4. Select **Send signed … XLM once**. A durable claim must succeed before the one POST of the exact retained wallet bytes. An HTTP response is unverified, not payment evidence.
 5. Select **Explicitly check original payment** to read that original hash, its single payment operation and ledger from fixed Testnet Horizon. There is no automatic polling. A matching observation displays the immutable ledger-confirmation time plus 300 seconds, not a new deadline.
 6. After that explicit observation in this panel, select **Check my donation status**. Freighter signs a personal message, not a transaction. The [status-only lookup](d1-donor-status-ui.md) shows stored allocations and issuance history for the exact original payment. It neither performs another Horizon check nor unlocks another donation.
@@ -18,16 +18,17 @@
 | Situation | Behavior |
 | --- | --- |
 | Existing scope, including a different entered amount | Recover its original UUID, economics and transaction before generating a new identity or reading a sequence. |
-| Prepared but unsigned | Review and explicitly sign the retained original. No replacement body or renewed timebounds. |
+| New draft, signing never started | Discard explicitly to release only this original draft, including an expired one. Discard never reads the account, calls the wallet, or sends. |
+| Legacy draft or signing started | No discard action. A wallet error or interruption cannot prove signing never happened. Recovery retains the exact original; there is no replacement body or renewed timebounds. |
 | Signed but not claimed | The retained exact bytes can be explicitly submitted once. |
 | Claimed, timeout, transport error, HTTP error or unknown | Never retry, clear, release or replace the claim. Recover and explicitly check the original instead. |
-| Competing tab/coordinator | Journal scope acquisition and submission claim choose the winner, not a React state flag. |
+| Competing tab/coordinator | The journal arbitrates scope acquisition, signing versus discard, and the submission claim. A stale button cannot discard a replacement or trigger a wallet on a discarded draft. |
 | Corrupt or substituted cached evidence | Reject through the existing original-bound validators; never use cached flags as release authority. |
 | Browser storage unavailable | Fail closed; no signing or sending without durable storage. |
 
-Changing profile sends nothing and releases nothing. Selection is locked synchronously during an explicit financial action, including wallet/storage waits. Configuration loading alone does not steal native radio focus or prevent another selection. A changed/unmounted panel rejects late results and cannot start a late network send; return to the original profile to recover its unchanged original. Both profiles keep independent network/pool/namespace scopes in the same existing journal; switching is not permission to resend an A payment as B.
+Changing profile sends nothing and releases nothing. Selection is locked synchronously during an explicit donation action, including discard and wallet/storage waits. Configuration loading alone does not steal native radio focus or prevent another selection. A changed/unmounted panel rejects late results and cannot start a late network send; return to the original profile to recover its unchanged original. Both profiles keep independent network/pool/namespace scopes in the same existing journal; switching is not permission to resend an A payment as B.
 
-The browser uses the IndexedDB journal `vaca-d1-donations`. Recovery reconstructs unsigned XDR and validates retained signatures through `donation-session`; optional opaque journal resolution evidence passes `validateStoredDonationEvidence`. This is consistency checking, **not authentication of local storage**. There is no new resolution writer, import/export channel or active-CB resolver. The signed donor-status endpoint is consumed only as a read of stored history; it does not release the original. Fresh observations are held in the current panel only; after reload explicitly check again before using status lookup. No secrets are exported.
+The browser uses the IndexedDB journal `vaca-d1-donations`; see [journal compatibility and atomic discard](d1-donation-journal-v2.md). Recovery reconstructs unsigned XDR and validates retained signatures through `donation-session`; optional opaque journal resolution evidence passes `validateStoredDonationEvidence`. This is consistency checking, **not authentication of local storage**. There is no new resolution writer, import/export channel or active-CB resolver. The signed donor-status endpoint is consumed only as a read of stored history; it does not release the original. Fresh observations are held in the current panel only; after reload explicitly check again before using status lookup. No secrets are exported.
 
 ## Boundaries to review
 
@@ -51,7 +52,7 @@ SSR view checks use the existing TypeScript `transpileModule`/ReactJSX approach 
 
 ### Portable browser regressions (S4/S7)
 
-`tests/d1/donation-flow-browser.spec.ts` contains the original donor/profile regressions and the status-only UI cases. The original three-case set described below was **not a byte-exact adoption or rerun of the disposable independent probes**. The earlier artifact handoff returned ENOENT and the then-missing test selection returned `Error: No tests found.` (exit 1, zero tests); that was unavailable input, not a product failure.
+`tests/d1/donation-flow-browser.spec.ts` covers the donor/profile regressions, explicit discard and the status-only UI cases. The original three-case set described below was **not a byte-exact adoption or rerun of the disposable independent probes**. The earlier artifact handoff returned ENOENT and the then-missing test selection returned `Error: No tests found.` (exit 1, zero tests); that was unavailable input, not a product failure.
 
 | Regression | What it proves | What it does not prove |
 | --- | --- | --- |

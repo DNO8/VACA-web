@@ -5,7 +5,7 @@ import { signMessage, signTransaction } from '@stellar/freighter-api';
 import { useLang, type StrKey } from '../lib/i18n';
 import type { D1Config } from '../lib/d1/commands';
 import { readD1PublicConfig } from '../lib/d1/public-config';
-import { openDonationJournal, type DonationJournalV2 } from '../lib/d1/donation-journal';
+import { openDonationJournal, type DonationJournalV3 } from '../lib/d1/donation-journal';
 import { createDonationFlow, type DonationFlow } from '../lib/d1/donation-flow';
 import { donationRecovery, type DonationRecovery } from '../lib/d1/donation-recovery';
 import type { D1Profile } from '../lib/d1/profile';
@@ -22,13 +22,13 @@ type ViewProps = {
   config: D1Config | null; recovery: DonationRecovery | null; amount: string; busy: boolean; status: Status; error: string;
   t: (key: StrKey, vars?: Record<string, string | number>) => string;
   onAmountChange: (amount: string) => void;
-  onPrepare: () => void; onSign: () => void; onSend: () => void; onCheck: () => void; onRecover: () => void;
+  onPrepare: () => void; onSign: () => void; onSend: () => void; onCheck: () => void; onRecover: () => void; onDiscard: () => void;
   lookupAvailable?: boolean; donorStatus?: DonorStatusLookupResult | null; onLookup?: () => void;
 };
 const buttonClass = 'min-h-12 w-full rounded border border-[var(--gold-primary)] px-2 py-2 text-xs font-semibold text-[var(--gold-primary)] disabled:opacity-40';
 
 /** Rendering boundary also used by offline accessibility/state checks. No financial effects. */
-export function D1DonationView({ config, recovery, amount, busy, status, error, t, onAmountChange, onPrepare, onSign, onSend, onCheck, onRecover,
+export function D1DonationView({ config, recovery, amount, busy, status, error, t, onAmountChange, onPrepare, onSign, onSend, onCheck, onRecover, onDiscard,
   lookupAvailable = false, donorStatus = null, onLookup = () => undefined }: ViewProps) {
   const id = useId();
   const original = recovery?.session.snapshot;
@@ -62,6 +62,8 @@ export function D1DonationView({ config, recovery, amount, busy, status, error, 
           {recovery.deadline && <p>{t('d1_original_deadline')}: <time dateTime={recovery.deadline}>{recovery.deadline}</time></p>}
           {recovery.evidence && <p>{t('d1_cached_evidence_notice')}</p>}
           {recovery.session.state === 'intent' && <button type="button" disabled={busy} onClick={onSign} className={buttonClass}>{t('d1_sign', { amount: original.intent.amount })}</button>}
+          {recovery.session.state === 'intent' && recovery.discardable &&
+            <button type="button" disabled={busy} onClick={onDiscard} className={buttonClass}>{t('d1_discard_draft')}</button>}
           {recovery.session.state === 'signed' && <button type="button" disabled={busy} onClick={onSend} className={buttonClass}>{t('d1_send', { amount: original.intent.amount })}</button>}
           {recovery.session.state === 'submission_claimed' && <>
             <button type="button" disabled={busy} onClick={onCheck} className={buttonClass}>{t('d1_check_original')}</button>
@@ -118,7 +120,7 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
   useEffect(() => {
     const version = ++generation.current;
     const controller = new AbortController();
-    let journal: DonationJournalV2 | undefined, flow: DonationFlow | undefined;
+    let journal: DonationJournalV3 | undefined, flow: DonationFlow | undefined;
     const current = () => !controller.signal.aborted && generation.current === version;
     setConfig(null); setRecovery(null); setError(''); setBusy(!!wallet); setStatus(wallet ? 'loading' : 'connect');
     setStatusEvidence(null); setDonorStatus(null); scopeController.current = controller;
@@ -145,7 +147,7 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
     return () => { controller.abort(); flow?.dispose(); journal?.close(); generation.current++; flowRef.current = null; scopeController.current = null; };
   }, [wallet, incidentId, profile]);
 
-  async function run(action: 'prepare' | 'sign' | 'send' | 'check' | 'recover') {
+  async function run(action: 'prepare' | 'sign' | 'send' | 'check' | 'recover' | 'discard') {
     const flow = flowRef.current, version = generation.current;
     if (!flow || inFlight.current || externalBusy) return;
     const current = () => generation.current === version && flowRef.current === flow;
@@ -159,6 +161,10 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
       else if (action === 'recover') retained = await flow.recover();
       else if (retained) {
         if (action === 'sign') retained = donationRecovery(await flow.sign(retained.session));
+        else if (action === 'discard') {
+          await flow.discard(retained.session);
+          retained = await flow.recover();
+        }
         else if (action === 'send') {
           await flow.send(retained.session);
           retained = await flow.recover(); nextStatus = 'submitted_unverified';
@@ -207,5 +213,6 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
   return <div ref={regionRef}><D1DonationView config={config} recovery={recovery} amount={amount} busy={busy || externalBusy} status={status} error={error} t={t}
     lookupAvailable={lookupAvailable} donorStatus={donorStatus} onLookup={() => void lookupStatus()}
     onAmountChange={value => { setAmount(value); setError(''); }} onPrepare={() => void run('prepare')}
-    onSign={() => void run('sign')} onSend={() => void run('send')} onCheck={() => void run('check')} onRecover={() => void run('recover')} /></div>;
+    onSign={() => void run('sign')} onSend={() => void run('send')} onCheck={() => void run('check')}
+    onRecover={() => void run('recover')} onDiscard={() => void run('discard')} /></div>;
 }

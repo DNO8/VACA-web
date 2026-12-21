@@ -1,13 +1,13 @@
-import type { DonationJournalV2 } from './donation-journal';
+import type { DonationJournalV3 } from './donation-journal';
 import { readDonationAccount } from './donation-account';
-import { donationRecovery, recoverDonation, validateDonationScope, type DonationScope } from './donation-recovery';
+import { recoverDonation, scopeKey, validateDonationScope, type DonationScope } from './donation-recovery';
 import { acquireDonation, signDonation, type DonationSession, type SignDonationTransaction } from './donation-session';
 import { createDonationIntent } from './donation-transaction';
 import { submitDonation } from './donation-submission';
 import { observeDonation } from './donation-observation';
 
 export type DonationFlowOptions = DonationScope & Readonly<{
-  journal: DonationJournalV2;
+  journal: DonationJournalV3;
   signTransaction: SignDonationTransaction;
   fetcher?: typeof fetch;
   uuid?: () => string;
@@ -61,7 +61,15 @@ export function createDonationFlow(options: DonationFlowOptions) {
         });
         active();
         const acquired = await acquireDonation(journal, intent, { sequence, fee: '100', timebounds: { minTime: 0, maxTime: time + 180 } });
-        return donationRecovery(acquired.record);
+        const recovery = await recoverDonation(journal, context); active();
+        if (!recovery || recovery.session.requestId !== acquired.record.requestId) throw new Error('d1_flow_original_mismatch');
+        return recovery;
+      });
+    },
+    discard(session: DonationSession) {
+      return exclusive(async () => {
+        if (session.state !== 'intent' || session.scope !== scopeKey(context)) throw new Error('d1_journal_not_discardable');
+        await journal.discardDraft(session.scope, session.requestId, JSON.stringify(session.snapshot));
       });
     },
     sign(session: DonationSession) {
