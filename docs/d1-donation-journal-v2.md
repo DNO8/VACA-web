@@ -1,6 +1,6 @@
 # Donation journal: one active original, with discard for proven-new drafts
 
-Journal v3 preserves the v2 scope and history contract. Only a new draft that
+The journal keeps the shipped v2 schema. Only a new draft that
 has never reached the wallet can be discarded. Legacy v1/v2 rows stay unchanged
 and are never marked safe to discard. There is no resolution writer or release
 API for a signed or claimed payment.
@@ -9,12 +9,11 @@ API for a signed or claimed payment.
 
 | Surface | Exact definition |
 | --- | --- |
-| Database version | `3`; older clients cannot reopen after upgrade; higher versions fail closed |
-| `donations` | Existing `requestId` key path, no auto-increment; unchanged record envelopes |
+| Database version | `2`; no upgrade for v2 clients and no downgrade of higher versions |
+| `donations` | Existing `requestId` key path, no auto-increment; unchanged legacy envelopes plus private draft and tombstone envelopes |
 | `donations.scope` index | Key path `scope`, nonunique, not multi-entry; retains all history |
 | `scopes` | Key path `scope`, no auto-increment, no indexes; `{scope, requestId, active}` |
 | `resolutions` | Key path `requestId`, no auto-increment, no indexes; `{requestId, evidence}` |
-| `drafts` | New in v3, key path `requestId`, no auto-increment or indexes. `{requestId, previous}` retains the prior resolved owner UUID (or `null`) while eligible; `previous: 'discarded'` reserves only the discarded UUID. |
 
 `openDonationJournal` returns `DonationJournalV3`, extending the existing journal
 interfaces. `read`, `saveSigned`, `claimSubmission`, exact-byte guards and the
@@ -45,9 +44,9 @@ pointer atomically, returning only after transaction completion.
 
 ## Discard and the wallet fence
 
-- Acquisition marks a newly stored owner in the same transaction; v1/v2 upgrades create the draft store empty. The v3 version boundary ensures an already-open v2 tab must close before v3 can create such a draft.
-- Before calling the wallet, `beginSigning` verifies the active scope, UUID and exact unsigned snapshot and commits removal of the proof. After a wallet error, reload or crash, the same original remains available for recovery but is no longer discardable. The wallet promise runs outside IndexedDB.
-- `discardDraft` requires that same active owner, snapshot and surviving proof in one read-write transaction. It deletes only the draft, restores the exact prior resolved pointer or removes the otherwise empty hold, and reserves the discarded UUID. Stale actions can't recreate that UUID or remove the replacement. No resolution is created or changed.
+- Opening at version 2 keeps legacy connections alive: a pending wallet callback can still save its signature. Acquisition stores new drafts as `state: 'draft'` with the prior resolved UUID (or `null`). Older clients reject this envelope before calling the wallet; current clients expose it as an ordinary intent.
+- Before calling the wallet, `beginSigning` verifies the active scope, UUID and exact unsigned snapshot and commits the ordinary intent envelope without draft proof. A wallet error, reload or crash cannot restore eligibility. The wallet promise runs outside IndexedDB.
+- `discardDraft` requires that same owner, snapshot and proof in one transaction. It replaces only the draft with an unindexed `{requestId, state: 'discarded'}` tombstone and restores the exact prior resolved pointer or removes the empty hold. Neither old nor current clients can reuse that UUID. No resolution is created or changed.
 
 Arguments retain the existing bounded scope/UUID/payload rules and sanitized
 `d1_journal_invalid_argument` errors. Aborted operations return
