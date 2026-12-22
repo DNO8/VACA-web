@@ -177,6 +177,44 @@ function observationReplies(snapshot: { unsignedXdr: string; transactionHash: st
   return replies;
 }
 
+test('automatic and explicit observation share a held original read in either order without writing', async () => {
+  const f = fixture();
+  const signed = await f.flow.sign((await f.flow.prepare('1')).session);
+  await f.flow.send(signed);
+  const original = (await f.flow.recover())!;
+  if (original.session.state !== 'submission_claimed') throw Error('fixture not claimed');
+  const replies = observationReplies(original.session.snapshot);
+  const journalBytes = JSON.stringify(await f.journal.read(id));
+  for (const manualFirst of [false, true]) {
+    const urls: string[] = [];
+    let start!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const observer = createDonationFlow({ ...context, journal: f.journal, signTransaction: async () => { throw Error('no wallet'); },
+      fetcher: async (url, init) => {
+        const key = String(url);
+        if (init?.method !== 'GET' || !Object.hasOwn(replies, key)) throw Error('fixture denied outbound');
+        urls.push(key); start(); await gate; return Response.json(replies[key]);
+      } });
+    const manual = () => observer.check(original.session);
+    const automatic = () => observer.observe(original.session, { signal: new AbortController().signal, expiresAt: performance.now() + 15_000 });
+    const first = manualFirst ? manual() : automatic();
+    await started;
+    if (manualFirst) await expect(manual()).rejects.toThrow(/^d1_flow_busy$/);
+    const joined = Promise.allSettled([first, manualFirst ? automatic() : manual()]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect.soft(urls).toEqual(Object.keys(replies).slice(0, 1));
+    release();
+    const results = await joined;
+    expect.soft(results[0]).toMatchObject({ status: 'fulfilled', value: { state: 'observed' } });
+    expect.soft(results[1]).toEqual(results[0]);
+    expect.soft(urls).toEqual(Object.keys(replies));
+    expect.soft(JSON.stringify(await f.journal.read(id))).toBe(journalBytes);
+    expect.soft(f.journal.mutations).toBe(3);
+    expect.soft(f.calls).toEqual({ uuid: 1, account: 1, sign: 1, send: 1 });
+  }
+});
+
 test('explicit original observation and validated cached evidence retain original +300s and never release repeat hold', async () => {
   const f = fixture(); const prepared = await f.flow.prepare('1'); const signed = await f.flow.sign(prepared.session);
   await f.flow.send(signed);

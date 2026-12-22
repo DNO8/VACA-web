@@ -18,8 +18,47 @@ export const probe = { calls: { prepare: 0, sign: 0, send: 0, check: 0, wallet: 
   hold: '', pending: 0, completed: 0, disposed: [], voteResults: [], configProfiles: [],
   statusCalls: [], statusMode: 'available', cached: false, mutations: 0, recoveries: 0, layouts: [],
   legacy: false, discards: [],
+  sendMode: 'unknown', autoMode: 'unresolved', financialPosts: 0, manualReads: 0, autoReads: [], notices: [], noticeStatus: 200, noticeAborts: 0,
   release() {}, render() {}, renderPanel() {}, renderSection() {}, unmount() {} };
 const sessions = new Map();
+probe.retained = () => [...sessions.values()].at(-1);
+const realFetch = window.fetch;
+window.fetch = async (url, init) => {
+  if (url !== '/api/d1/confirm-payment') return realFetch(url, init);
+  probe.notices.push({ url, ...init, signal: init.signal?.aborted, headers: Object.fromEntries(new Headers(init.headers)) });
+  const status = probe.noticeStatus;
+  if (status === 0) throw Error('synthetic network failure');
+  if (status === -1) {
+    init.signal.addEventListener('abort', () => probe.noticeAborts++, { once: true });
+    await gate('notice'); // Ignore abort and deliver the late acknowledgment on explicit release.
+  }
+  return Response.json({ ok: status === 200 || status === -1 }, { status: status === -1 ? 200 : status, headers: { 'cache-control': 'no-store' } });
+};
+probe.installClock = () => {
+  const timers = new Map(), set = window.setTimeout, clear = window.clearTimeout;
+  let id = -1, elapsed = 0;
+  window.setTimeout = (fn, ms, ...args) => {
+    if (ms < 1000 || !Number.isFinite(ms)) return set(fn, ms, ...args);
+    timers.set(--id, { ms, due: elapsed + ms, run: () => fn(...args) });
+    return id;
+  };
+  window.clearTimeout = handle => { if (handle < 0) timers.delete(handle); else clear(handle); };
+  probe.fireTimer = ms => {
+    const timer = [...timers].find(([, value]) => value.ms === ms);
+    if (!timer) return false;
+    timers.delete(timer[0]); timer[1].run(); return true;
+  };
+  probe.advanceClock = async ms => {
+    const end = elapsed + ms;
+    while (true) {
+      const next = [...timers].filter(([, timer]) => timer.due <= end).sort((a, b) => a[1].due - b[1].due)[0];
+      if (!next) break;
+      elapsed = next[1].due; timers.delete(next[0]); next[1].run();
+      await new Promise(resolve => set(resolve, 0));
+    }
+    elapsed = end;
+  };
+};
 async function gate(action) {
   if (probe.hold === action) {
     probe.hold = ''; probe.pending++;
@@ -61,6 +100,8 @@ export async function lookupDonorPaymentStatus({ config, evidence, profile, sign
 }
 export function createDonationFlow({ incidentId, config, donor: currentDonor }) {
   const scope = JSON.stringify([config.namespace, currentDonor, incidentId]);
+  const read = session => ({ requestId: session.requestId, transactionHash: session.snapshot.transactionHash });
+  let autoRead;
   return {
     dispose() { probe.disposed.push(incidentId); },
     async recover() {
@@ -87,11 +128,27 @@ export function createDonationFlow({ incidentId, config, donor: currentDonor }) 
     async send(session) {
       probe.calls.send++; await gate('send'); probe.mutations++;
       sessions.set(scope, { ...session, state: 'submission_claimed' });
-      return { state: 'unknown', transactionHash: session.snapshot.transactionHash };
+      if (probe.sendMode === 'claim_failure') throw Error('d1_submission_invalid_claim');
+      if (probe.sendMode !== 'already_claimed') probe.financialPosts++;
+      return probe.sendMode === 'mismatched_original' ? { ...read(session), state: 'unknown', transactionHash: '0'.repeat(64) }
+        : { ...read(session), state: probe.sendMode, httpStatus: 200 };
+    },
+    async observe(session, { signal }) {
+      const record = { incident: incidentId, ...read(session), aborted: signal.aborted };
+      probe.autoReads.push(record);
+      signal.addEventListener('abort', () => { record.aborted = true; }, { once: true });
+      autoRead = (async () => {
+        await gate('auto'); // Deliberately ignore abort; a late positive result must never notify.
+        return probe.autoMode === 'observed' ? { ...read(session), state: 'observed', evidence: evidenceFor(session) }
+          : { ...read(session), state: 'unresolved' };
+      })();
+      try { return await autoRead; } finally { autoRead = undefined; }
     },
     async check(session) {
-      probe.calls.check++; await gate('check');
-      return { state: 'observed', evidence: evidenceFor(session) };
+      probe.calls.check++;
+      if (autoRead) return autoRead;
+      probe.manualReads++; await gate('check');
+      return { ...read(session), state: 'observed', evidence: evidenceFor(session) };
     }
   };
 }
@@ -179,6 +236,10 @@ type Probe = {
   statusMode: string; cached: boolean; mutations: number; recoveries: number; legacy: boolean; discards: string[];
   renderPanel(wallet: string, incidentId: string, profile: string): void;
   renderSection(wallet: string, incidentId: string): void;
+  sendMode: string; autoMode: string; financialPosts: number; manualReads: number; noticeStatus: number;
+  autoReads: { incident: string; requestId: string; transactionHash: string; aborted: boolean }[];
+  notices: unknown[]; noticeAborts: number; retained(): unknown;
+  installClock(): void; fireTimer(ms: number): boolean; advanceClock(ms: number): Promise<void>;
   layouts: { wallet: string; incidentId: string; aborted: boolean[]; snapshotVisible: boolean; originalVisible: boolean }[];
 };
 type BrowserWindow = typeof window & { donorProbe: Probe; journalModule: typeof import('../../src/lib/d1/donation-journal'); journal: DonationJournalV2 };
@@ -227,6 +288,138 @@ async function retainedOnly(page: Page) {
   await expect(page.getByText('d1_delivery_unknown', { exact: true })).toBeVisible();
   await expect(page.getByText('d1_settlement_unknown', { exact: true })).toBeVisible();
 }
+
+test('winning Pool A sends observe independently, once per batch and within the panel lifetime', async ({ pages: [page] }) => {
+  test.setTimeout(45_000);
+  await page.addScriptTag({ content: bundle });
+  await page.evaluate(() => (window as BrowserWindow).donorProbe.installClock());
+  const snapshot = () => page.evaluate(() => {
+    const p = (window as BrowserWindow).donorProbe;
+    return { reads: p.autoReads.slice(), notices: p.notices.slice(), retained: p.retained(), pending: p.pending, noticeAborts: p.noticeAborts,
+      signatures: p.calls.sign, financialPosts: p.financialPosts, manualReads: p.manualReads, statusCalls: p.statusCalls.slice() };
+  });
+  const check = page.getByRole('button', { name: 'd1_check_original', exact: true });
+  const lookup = page.getByRole('button', { name: 'd1_donor_status_lookup', exact: true });
+  const select = (incident: string, profile = 'A') => page.evaluate(({ incident, profile }) =>
+    (window as BrowserWindow).donorProbe.renderPanel('synthetic-donor', incident, profile), { incident, profile });
+  const fire = (ms: number) => page.evaluate(ms => (window as BrowserWindow).donorProbe.fireTimer(ms), ms);
+  async function send(incident: string, { profile = 'A', sendMode = 'unknown', autoMode = 'observed', held = false, noticeStatus = 200 } = {}) {
+    await select(incident, profile);
+    await page.evaluate(({ sendMode, autoMode, held, noticeStatus }) => {
+      const p = (window as BrowserWindow).donorProbe;
+      Object.assign(p, { sendMode, autoMode, noticeStatus, hold: held ? 'auto' : noticeStatus === -1 ? 'notice' : '' });
+    }, { sendMode, autoMode, held, noticeStatus });
+    await page.getByRole('button', { name: 'd1_prepare', exact: true }).click();
+    await page.getByRole('button', { name: 'd1_sign:5', exact: true }).click();
+    await page.getByRole('button', { name: 'd1_send:5', exact: true }).click();
+    await expect(check).toBeEnabled();
+  }
+  await test.step('successful response and unknown transport both observe; only an observed original sends the exact hint', async () => {
+    for (const sendMode of ['response_unverified', 'unknown']) {
+      const before = await snapshot();
+      await send(sendMode, { sendMode, held: true });
+      await expect(donationStatus(page)).toHaveText('d1_submitted_unverified');
+      const during = await snapshot();
+      expect.soft(during.reads.slice(before.reads.length)).toEqual([{ incident: sendMode, requestId: 'render-only-id', transactionHash: 'a'.repeat(64), aborted: false }]);
+      expect.soft(during.pending).toBe(1);
+      expect.soft(during.notices).toEqual(before.notices);
+      await expect(lookup).toBeDisabled();
+      // Joining the held batch must not start a second read or enable proof until positive.
+      if (sendMode === 'unknown') await check.click();
+      await release(page);
+      if (sendMode === 'unknown') await expect(lookup).toBeEnabled(); else await expect(lookup).toBeDisabled();
+      const after = await snapshot();
+      expect.soft(after.notices.slice(before.notices.length)).toEqual([{ url: '/api/d1/confirm-payment', method: 'POST', credentials: 'omit',
+        redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal: false, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ transaction_hash: 'a'.repeat(64), operation_id: '9223372036854775807', incident_id: sendMode }) }]);
+      expect.soft(after.manualReads).toBe(before.manualReads);
+      expect.soft(after.signatures - before.signatures).toBe(1);
+      expect.soft(after.financialPosts - before.financialPosts).toBe(1);
+      expect.soft(after.retained).toEqual(during.retained);
+      expect.soft(after.statusCalls).toEqual([]);
+      expect.soft(await fire(2000)).toBe(false);
+      await retainedOnly(page);
+    }
+  });
+  await test.step('mount, recovery, Pool B, a lost claim and a thrown acknowledgement cannot start unsolicited reads', async () => {
+    const before = await snapshot();
+    await send('B', { profile: 'B' });
+    await send('lost', { sendMode: 'already_claimed' });
+    await send('failed', { sendMode: 'claim_failure' });
+    await send('different-original', { sendMode: 'mismatched_original' });
+    await select('response_unverified'); // Fresh panel, old claimed original.
+    await expect(check).toBeEnabled();
+    await page.getByRole('button', { name: 'd1_recover', exact: true }).click();
+    const after = await snapshot();
+    expect.soft(after.reads).toEqual(before.reads);
+    expect.soft(after.notices).toEqual(before.notices);
+    expect.soft(after.financialPosts - before.financialPosts).toBe(2);
+  });
+  await test.step('three reads exhaust without a hint; explicit check still works and retains the original', async () => {
+    const before = await snapshot();
+    await send('unresolved', { autoMode: 'unresolved' });
+    const original = (await snapshot()).retained;
+    expect.soft(await fire(2000)).toBe(true);
+    expect.soft(await fire(4000)).toBe(true);
+    const after = await snapshot();
+    expect.soft(after.reads.length - before.reads.length).toBe(3);
+    expect.soft(after.notices).toEqual(before.notices);
+    await check.click();
+    await expect(donationStatus(page)).toHaveText('d1_observed');
+    const checked = await snapshot();
+    expect.soft(checked.manualReads - before.manualReads).toBe(1);
+    expect.soft(checked.financialPosts - before.financialPosts).toBe(1);
+    expect.soft(checked.retained).toEqual(original);
+    await retainedOnly(page);
+  });
+  await test.step('failed, timed out and late notice responses never release or replay the original', async () => {
+    for (const noticeStatus of [503, 0, 504, -1]) {
+      const before = await snapshot();
+      await send(`notice-${noticeStatus}`, { noticeStatus });
+      const sent = await snapshot();
+      expect.soft(sent.notices.length - before.notices.length).toBe(1);
+      if (noticeStatus === -1) {
+        expect.soft(sent.pending).toBe(1);
+        expect.soft(await fire(15000)).toBe(true);
+        expect.soft((await snapshot()).noticeAborts - before.noticeAborts).toBe(1);
+        await release(page);
+      }
+      await page.evaluate(() => (window as BrowserWindow).donorProbe.advanceClock(11_000));
+      const after = await snapshot();
+      expect.soft(after.pending).toBe(0);
+      expect.soft(after.notices).toEqual(sent.notices);
+      expect.soft(after.retained).toEqual(sent.retained);
+      expect.soft(after.financialPosts - before.financialPosts).toBe(1);
+      expect.soft(after.signatures - before.signatures).toBe(1);
+      expect.soft(after.statusCalls).toEqual([]);
+      await expect(donationStatus(page)).toHaveText('d1_submitted_unverified');
+      await expect(lookup).toBeDisabled();
+      await retainedOnly(page);
+    }
+  });
+  await test.step('deadline, scope changes and unmount abort pending work even if it later resolves positively', async () => {
+    for (const end of ['deadline', 'wallet', 'incident', 'profile', 'delay', 'unmount']) {
+      const before = await snapshot();
+      await send(end, { held: end !== 'delay', autoMode: end === 'delay' ? 'unresolved' : 'observed' });
+      if (end === 'deadline') expect.soft(await fire(15000)).toBe(true);
+      else if (end === 'unmount') await page.evaluate(() => (window as BrowserWindow).donorProbe.unmount());
+      else if (end === 'wallet') {
+        await page.evaluate(() => (window as BrowserWindow).donorProbe.renderPanel('replacement-wallet', 'wallet', 'A'));
+        await expect(page.getByRole('button', { name: 'd1_prepare', exact: true })).toBeEnabled();
+      } else {
+        await select(end === 'incident' || end === 'delay' ? `changed-${end}` : end, end === 'profile' ? 'B' : 'A');
+        await expect(page.getByRole('button', { name: 'd1_prepare', exact: true })).toBeEnabled();
+      }
+      await release(page);
+      const after = await snapshot();
+      expect.soft(after.reads.slice(before.reads.length).map(call => call.aborted)).toEqual([true]);
+      expect.soft(after.notices).toEqual(before.notices);
+      expect.soft(await fire(2000)).toBe(false);
+      if (end === 'deadline') await expect(donationStatus(page)).toHaveText('d1_submitted_unverified');
+      else await expect(page.getByText('a'.repeat(64), { exact: true })).toHaveCount(0);
+    }
+  });
+});
 
 test('production panel keeps preparation/signing explicit and excludes busy wallet/vote work', async ({ pages: [page] }) => {
   await connect(page);

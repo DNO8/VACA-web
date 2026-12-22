@@ -5,6 +5,7 @@ import { readDonation } from './donation-session';
 export type DonationObservation = Readonly<{ requestId: string; transactionHash: string } & (
   { state: 'observed'; evidence: DonationEvidence } | { state: 'unresolved' }
 )>;
+export type DonationObservationWindow = Readonly<{ signal: AbortSignal; expiresAt: number }>;
 export type DonationObservationErrorCode = 'invalid_fetcher' | 'not_found' | 'not_submitted';
 /** Pre-network rejection only; existing sanitized session/validation errors also propagate. */
 export class DonationObservationError extends Error {
@@ -72,9 +73,9 @@ async function readJson(url: string, fetcher: typeof fetch, signal: AbortSignal)
   }
 }
 
-/** Explicit readonly Horizon report observation, never settlement or cryptographic inclusion proof. */
+/** Readonly Horizon report observation, never settlement or cryptographic inclusion proof. */
 export async function observeDonation(
-  journal: DonationJournal, expectedIntent: unknown, fetcher: typeof fetch = globalThis.fetch,
+  journal: DonationJournal, expectedIntent: unknown, fetcher: typeof fetch = globalThis.fetch, window?: DonationObservationWindow,
 ): Promise<DonationObservation> {
   if (typeof fetcher !== 'function') throw new DonationObservationError('invalid_fetcher');
   const current = await readDonation(journal, expectedIntent);
@@ -83,30 +84,38 @@ export async function observeDonation(
   const identity = { requestId: current.requestId, transactionHash: current.snapshot.transactionHash };
   const unresolved = Object.freeze({ ...identity, state: 'unresolved' as const });
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop: (() => void) | undefined;
   try {
     const controller = new AbortController();
     const { signal } = controller;
     const deadline = new Promise<DonationObservation>(resolve => {
-      timer = setTimeout(() => {
-        resolve(unresolved);
-        controller.abort();
-      }, 10_000);
+      stop = () => { resolve(unresolved); controller.abort(); };
+      const remaining = window ? window.expiresAt - performance.now() : 10_000;
+      if (window?.signal.aborted || remaining <= 0) stop();
+      else {
+        window?.signal.addEventListener('abort', stop, { once: true });
+        timer = setTimeout(stop, Math.min(10_000, remaining));
+      }
     });
+    const checkWindow = () => {
+      if (window && performance.now() >= window.expiresAt) stop?.();
+      active(signal);
+    };
     const request = async (): Promise<DonationObservation> => {
       const base = `https://horizon-testnet.stellar.org/transactions/${identity.transactionHash}`;
-      active(signal);
+      checkWindow();
       const transaction = await readJson(base, fetcher, signal);
-      active(signal);
+      checkWindow();
       if (!transaction || typeof transaction !== 'object' || Array.isArray(transaction)) return unresolved;
       const tx = transaction as Record<string, unknown>;
       // Validate before deriving any ledger path or starting any subsequent GET.
       if (tx.hash !== identity.transactionHash || tx.successful !== true || tx.operation_count !== 1 ||
         typeof tx.ledger !== 'number' || !Number.isInteger(tx.ledger) || tx.ledger <= 0 || tx.ledger > 4294967295) return unresolved;
-      active(signal);
+      checkWindow();
       const operations = await readJson(`${base}/operations?limit=2&order=asc`, fetcher, signal);
-      active(signal);
+      checkWindow();
       const ledger = await readJson(`https://horizon-testnet.stellar.org/ledgers/${tx.ledger}`, fetcher, signal);
-      active(signal);
+      checkWindow();
       const evidence = parseDonationEvidence(current.snapshot, transaction, operations, ledger);
       return Object.freeze({ ...identity, state: 'observed', evidence });
     };
@@ -114,5 +123,8 @@ export async function observeDonation(
     // The attached catch consumes late failures; each await checks abort before proceeding.
     return await Promise.race([request().catch(() => unresolved), deadline]);
   } catch { return unresolved; }
-  finally { if (timer !== undefined) clearTimeout(timer); }
+  finally {
+    if (stop) window?.signal.removeEventListener('abort', stop);
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

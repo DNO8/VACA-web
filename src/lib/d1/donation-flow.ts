@@ -4,7 +4,7 @@ import { recoverDonation, scopeKey, validateDonationScope, type DonationScope } 
 import { acquireDonation, signDonation, type DonationSession, type SignDonationTransaction } from './donation-session';
 import { createDonationIntent } from './donation-transaction';
 import { submitDonation } from './donation-submission';
-import { observeDonation } from './donation-observation';
+import { observeDonation, type DonationObservation, type DonationObservationWindow } from './donation-observation';
 
 export type DonationFlowOptions = DonationScope & Readonly<{
   journal: DonationJournalV3;
@@ -22,7 +22,7 @@ function nativeAmount(input: string): string {
   return amount;
 }
 
-/** Explicit actions only. Durable journal arbitration, never a UI flag, owns send exclusion. */
+/** Explicit mutations and read-only observation. Durable journal arbitration owns send exclusion. */
 export function createDonationFlow(options: DonationFlowOptions) {
   const context = validateDonationScope(options), { journal, signTransaction } = options;
   const fetcher = options.fetcher ?? globalThis.fetch;
@@ -30,6 +30,7 @@ export function createDonationFlow(options: DonationFlowOptions) {
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const controller = new AbortController();
   let busy = false;
+  let reading: { requestId: string; transactionHash: string; result: Promise<DonationObservation> } | undefined;
   const active = () => { if (controller.signal.aborted) throw new Error('d1_flow_inactive'); };
   async function exclusive<T>(action: () => Promise<T>): Promise<T> {
     active();
@@ -41,6 +42,18 @@ export function createDonationFlow(options: DonationFlowOptions) {
     const recovery = await recoverDonation(journal, context); active();
     if (!recovery || JSON.stringify(recovery.session.snapshot.intent) !== JSON.stringify(session.snapshot.intent)) throw new Error('d1_flow_original_mismatch');
     return recovery.session;
+  }
+  async function observeOriginal(session: DonationSession, window?: DonationObservationWindow) {
+    const retained = await original(session);
+    const { requestId, snapshot: { transactionHash, intent } } = retained;
+    if (window && (window.signal.aborted || retained.state !== 'submission_claimed' ||
+      session.requestId !== requestId || session.snapshot.transactionHash !== transactionHash)) throw new Error('d1_flow_original_mismatch');
+    if (reading?.requestId === requestId && reading.transactionHash === transactionHash) return reading.result;
+    const budget = window && { ...window, signal: AbortSignal.any([window.signal, controller.signal]) };
+    const result = observeDonation(journal, intent, fetcher, budget);
+    reading = { requestId, transactionHash, result };
+    try { return await result; }
+    finally { if (reading?.result === result) reading = undefined; }
   }
   return Object.freeze({
     dispose() { controller.abort(); },
@@ -84,11 +97,12 @@ export function createDonationFlow(options: DonationFlowOptions) {
         return submitDonation(journal, retained.snapshot.intent, fetcher);
       });
     },
+    observe(session: DonationSession, window: DonationObservationWindow) {
+      active();
+      return observeOriginal(session, window);
+    },
     check(session: DonationSession) {
-      return exclusive(async () => {
-        const retained = await original(session);
-        return observeDonation(journal, retained.snapshot.intent, fetcher);
-      });
+      return exclusive(() => observeOriginal(session));
     },
   });
 }

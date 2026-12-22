@@ -43,7 +43,7 @@ const notify = `${custody}/internal-issuance-notify`;
 const ack = () => Response.json({ ok: true }, { headers: { 'cache-control': 'no-store' } });
 
 function probe(f = fixture(), options: { config?: object; ack?: (init: RequestInit) => Response | Promise<Response>;
-  blockedConfig?: Promise<void>; missingHashes?: string[] } = {}) {
+  blockedConfig?: Promise<void>; blockedLedger?: Promise<void>; missingHashes?: string[] } = {}) {
   const calls: { url: string; init: RequestInit }[] = [];
   const denied: string[] = [];
   const txUrl = `${horizon}/transactions/${f.hint.transaction_hash}`;
@@ -54,7 +54,7 @@ function probe(f = fixture(), options: { config?: object; ack?: (init: RequestIn
     if (url === urls[0] && init.method === 'GET') { await options.blockedConfig; return Response.json(options.config ?? config); }
     if (url === urls[1] && init.method === 'GET') return Response.json(f.transaction);
     if (url === urls[2] && init.method === 'GET') return Response.json({ _embedded: { records: [f.op] } });
-    if (url === urls[3] && init.method === 'GET') return Response.json(f.ledger);
+    if (url === urls[3] && init.method === 'GET') { await options.blockedLedger; return Response.json(f.ledger); }
     if (options.missingHashes?.some(hash => url === `${horizon}/transactions/${hash}`) && init.method === 'GET') return new Response(null, { status: 404 });
     if (url === notify && init.method === 'POST') return options.ack?.(init) ?? ack();
     denied.push(url);
@@ -157,6 +157,25 @@ test('static Pool A confirmation only sends an independently verified, bounded p
       expect.soft(p.posts()).toEqual([]);
       await result(await p.run(), 200);
       expect.soft(p.posts()).toHaveLength(1);
+    });
+    now += 10_001;
+    await test.step('verification completing after the deadline never dispatches a private POST', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const p = probe(fixture(), { blockedLedger: gate });
+      try {
+        await result(await p.run(), 504, 'confirmation_timeout');
+        expect.soft(p.calls.map(call => call.url)).toEqual(p.urls.slice(0, -1));
+        expect.soft(p.posts()).toHaveLength(0);
+        expect.soft(p.calls.at(-1)?.init.signal?.aborted).toBe(true);
+      } finally {
+        release();
+      }
+      // The mock deliberately ignores abort: release valid evidence and drain its continuation.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect.soft(p.posts()).toHaveLength(0);
+      expect.soft(p.calls.map(call => call.url)).toEqual(p.urls.slice(0, -1));
+      expect.soft(p.denied).toEqual([]);
     });
     now += 10_001;
     await test.step('bad ack, redirect, failure and stalled fetch produce only one private attempt and no error leakage', async () => {

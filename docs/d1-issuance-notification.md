@@ -1,6 +1,6 @@
 # Pool A payment confirmation hint (server only)
 
-`POST /api/d1/confirm-payment` checks a Pool A payment on Stellar Testnet and sends a private hint to VACA only if the evidence agrees. `200 {"ok":true}` acknowledges receipt of the hint, **not** incident eligibility, issuance, settlement, or a Claimable Balance. This change does not wire the browser to call the route automatically.
+`POST /api/d1/confirm-payment` checks a Pool A payment on Stellar Testnet and sends a private hint to VACA only if the evidence agrees. `200 {"ok":true}` acknowledges receipt of the hint, **not** incident eligibility, issuance, settlement, or a Claimable Balance. The [Pool A browser flow](d1-first-donation-flow.md#pool-a-background-check) calls this route after a positively observed winning send; Pool B and recovery do not call it.
 
 ## Public request
 

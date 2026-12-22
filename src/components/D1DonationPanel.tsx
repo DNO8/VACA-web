@@ -7,6 +7,7 @@ import type { D1Config } from '../lib/d1/commands';
 import { readD1PublicConfig } from '../lib/d1/public-config';
 import { openDonationJournal, type DonationJournalV3 } from '../lib/d1/donation-journal';
 import { createDonationFlow, type DonationFlow } from '../lib/d1/donation-flow';
+import { observeSubmittedDonation } from '../lib/d1/donation-auto-observation';
 import { donationRecovery, type DonationRecovery } from '../lib/d1/donation-recovery';
 import type { D1Profile } from '../lib/d1/profile';
 import type { DonationEvidence } from '../lib/d1/donation-evidence';
@@ -101,6 +102,7 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
   const [donorStatus, setDonorStatus] = useState<DonorStatusLookupResult | null>(null);
   const scopeController = useRef<AbortController | null>(null);
   const pendingLookup = useRef<{ controller: AbortController; release: () => void } | null>(null);
+  const pendingObservation = useRef<AbortController | null>(null);
   const flowRef = useRef<DonationFlow | null>(null);
   const generation = useRef(0);
   const inFlight = useRef(false);
@@ -111,7 +113,9 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
   useLayoutEffect(() => () => {
-    // Cancel this read at the context commit, before late signer/fetch microtasks.
+    // Cancel detached reads at the context commit, before late signer/fetch microtasks.
+    pendingObservation.current?.abort();
+    pendingObservation.current = null;
     const pending = pendingLookup.current;
     pendingLookup.current = null;
     if (pending) { pending.controller.abort(); inFlight.current = false; pending.release(); }
@@ -166,8 +170,14 @@ export default function D1DonationPanel({ wallet, incidentId, onBusyChange, onEx
           retained = await flow.recover();
         }
         else if (action === 'send') {
-          await flow.send(retained.session);
+          const automatic = profile === 'A' ? new AbortController() : null;
+          if (automatic) pendingObservation.current = automatic;
+          const submission = await flow.send(retained.session);
           retained = await flow.recover(); nextStatus = 'submitted_unverified';
+          if (automatic && retained && current()) {
+            const { session } = retained;
+            void observeSubmittedDonation(submission, session, budget => flow.observe(session, budget), automatic.signal);
+          }
         }
         else if (action === 'check') {
           const observation = await flow.check(retained.session);
