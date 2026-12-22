@@ -67,6 +67,10 @@ function validateParameters(value: unknown): DonationParameters {
   }
 }
 
+export function donationMemoHash(incidentId: string) {
+  return hash(Buffer.from('vaca.d1.donation.v1\n' + incidentId, 'utf8'));
+}
+
 /** Pure unsigned builder. Time bounds are transaction validity, NOT D1 financial expiry. */
 export function buildDonationTransaction(intent: unknown, parameters: unknown): DonationTransaction {
   const retained = validateDonationIntent(intent);
@@ -77,7 +81,7 @@ export function buildDonationTransaction(intent: unknown, parameters: unknown): 
       fee: params.fee, timebounds: { ...params.timebounds }, networkPassphrase: Networks.TESTNET,
     }).addOperation(Operation.payment({
       source: retained.donor, destination: retained.config.pool_public_key, asset, amount: retained.amount,
-    })).addMemo(Memo.hash(hash(Buffer.from('vaca.d1.donation.v1\n' + retained.incident_id, 'utf8')))).build();
+    })).addMemo(Memo.hash(donationMemoHash(retained.incident_id))).build();
     return Object.freeze({ intent: retained, parameters: params, unsignedXdr: tx.toXDR(), transactionHash: tx.hash().toString('hex') });
   } catch {
     throw new Error('d1_invalid_donation_parameters');

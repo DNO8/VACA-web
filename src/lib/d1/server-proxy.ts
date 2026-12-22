@@ -1,4 +1,5 @@
 import { StrKey } from '@stellar/stellar-sdk';
+import type { D1Config } from './commands';
 import { D1_B, assertProfileConfig, matchesBCommand, profileBase, type D1Profile } from './profile';
 import { receiptAccount, receiptId } from './receipt-context';
 import { parseRefundReceipt, type RefundReceiptContext } from './refund-receipt';
@@ -100,11 +101,13 @@ function isJson(headers: Headers): boolean {
   return headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json';
 }
 
-function validConfig(value: unknown): value is Record<string, unknown> {
+function validConfig(value: unknown): value is Omit<D1Config, 'namespace'> {
   return object(value) && Object.keys(value).sort().join(',') === 'donation_ttl_seconds,network,pool_public_key' &&
     value.network === 'TESTNET' && value.donation_ttl_seconds === 300 &&
     typeof value.pool_public_key === 'string' && StrKey.isValidEd25519PublicKey(value.pool_public_key);
 }
+
+export { configuration as custodyProxyConfiguration, BodyLimitError, readBounded, isJson, validConfig as isCustodyPublicConfig };
 
 const refundRoutes = [
   { path: 'refund-status', version: 1, action: 'refund_status' },
