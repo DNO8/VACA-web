@@ -215,6 +215,71 @@ test('automatic and explicit observation share a held original read in either or
   }
 });
 
+test('one explicit check keeps its budget when a joined automatic batch expires', async () => {
+  const f = fixture();
+  await f.flow.send(await f.flow.sign((await f.flow.prepare('1')).session));
+  const original = (await f.flow.recover())!;
+  if (original.session.state !== 'submission_claimed') throw Error('fixture not claimed');
+  const { transactionHash } = original.session.snapshot;
+  const replies = observationReplies(original.session.snapshot);
+  const urls = Object.keys(replies);
+  const stored = JSON.stringify(await f.journal.read(id));
+  for (const mode of ['window', 'batch', 'negative', 'cancel', 'dispose']) {
+    const calls: string[] = [];
+    const scope = new AbortController();
+    const expiresAt = performance.now() + (mode === 'window' ? 300 : 14_000);
+    let start!: () => void, release!: () => void, replace!: () => void, resume!: () => void;
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const replacement = new Promise<void>(resolve => { replace = resolve; });
+    const heldReplacement = new Promise<void>(resolve => { resume = resolve; });
+    let firstSignal: AbortSignal | null | undefined;
+    const observer = createDonationFlow({ ...context, journal: f.journal, signTransaction: async () => { throw Error('no wallet'); },
+      fetcher: async (url, init) => {
+        const key = String(url);
+        if (init?.method !== 'GET' || !Object.hasOwn(replies, key)) throw Error('fixture denied outbound');
+        calls.push(key);
+        if (calls.length === 1) {
+          firstSignal = init.signal; start(); await held;
+          if (mode === 'negative') return new Response(null, { status: 404 });
+        } else if (calls.length === 2 && mode === 'batch') {
+          replace(); await heldReplacement;
+        }
+        return Response.json(replies[key]);
+      } });
+    const automatic = observer.observe(original.session, { signal: scope.signal, expiresAt });
+    await started;
+    if (mode === 'batch') await new Promise<void>(resolve => setTimeout(resolve, 750));
+    const manual = observer.check(original.session);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect.soft(calls, mode).toEqual(urls.slice(0, 1));
+    if (mode === 'negative') release();
+    if (mode === 'cancel') scope.abort();
+    if (mode === 'dispose') observer.dispose();
+    const unresolved = { requestId: id, transactionHash, state: 'unresolved' };
+    expect.soft(await automatic, mode).toEqual(unresolved);
+    expect.soft(firstSignal?.aborted, mode).toBe(mode !== 'negative');
+    release(); // Late valid evidence from the expired request must not revive it.
+    const timedOut = mode === 'window' || mode === 'batch';
+    let laterAutomatic: typeof automatic | undefined;
+    if (mode === 'batch') {
+      const startedReplacement = await Promise.race([replacement.then(() => true), manual.then(() => false)]);
+      expect.soft(startedReplacement).toBe(true);
+      if (startedReplacement) laterAutomatic = observer.observe(original.session, { signal: scope.signal, expiresAt });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      resume();
+    }
+    const checked = await manual;
+    expect.soft(checked, mode).toMatchObject(timedOut ? { state: 'observed', evidence: { payment: { transaction_hash: transactionHash, operation_id: '1234' } } } : unresolved);
+    if (laterAutomatic) expect.soft(await laterAutomatic).toEqual(checked);
+    expect.soft(calls, mode).toEqual(timedOut ? [urls[0], ...urls] : [urls[0]]);
+    expect.soft(JSON.stringify(await f.journal.read(id))).toBe(stored);
+    expect.soft((await f.flow.recover())?.repeatBlocked).toBe(true);
+    expect.soft(f.journal.mutations).toBe(3);
+    expect.soft(f.calls).toEqual({ uuid: 1, account: 1, sign: 1, send: 1 });
+  }
+});
+
 test('explicit original observation and validated cached evidence retain original +300s and never release repeat hold', async () => {
   const f = fixture(); const prepared = await f.flow.prepare('1'); const signed = await f.flow.sign(prepared.session);
   await f.flow.send(signed);

@@ -30,7 +30,7 @@ export function createDonationFlow(options: DonationFlowOptions) {
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const controller = new AbortController();
   let busy = false;
-  let reading: { requestId: string; transactionHash: string; result: Promise<DonationObservation> } | undefined;
+  let reading: { requestId: string; transactionHash: string; result: Promise<DonationObservation>; expired: () => boolean } | undefined;
   const active = () => { if (controller.signal.aborted) throw new Error('d1_flow_inactive'); };
   async function exclusive<T>(action: () => Promise<T>): Promise<T> {
     active();
@@ -43,17 +43,46 @@ export function createDonationFlow(options: DonationFlowOptions) {
     if (!recovery || JSON.stringify(recovery.session.snapshot.intent) !== JSON.stringify(session.snapshot.intent)) throw new Error('d1_flow_original_mismatch');
     return recovery.session;
   }
-  async function observeOriginal(session: DonationSession, window?: DonationObservationWindow) {
-    const retained = await original(session);
-    const { requestId, snapshot: { transactionHash, intent } } = retained;
-    if (window && (window.signal.aborted || retained.state !== 'submission_claimed' ||
-      session.requestId !== requestId || session.snapshot.transactionHash !== transactionHash)) throw new Error('d1_flow_original_mismatch');
-    if (reading?.requestId === requestId && reading.transactionHash === transactionHash) return reading.result;
+  function currentRead(session: DonationSession) {
+    return reading?.requestId === session.requestId && reading.transactionHash === session.snapshot.transactionHash ? reading : undefined;
+  }
+  function startRead(session: DonationSession, window?: DonationObservationWindow) {
+    const { requestId, snapshot: { transactionHash, intent } } = session;
     const budget = window && { ...window, signal: AbortSignal.any([window.signal, controller.signal]) };
-    const result = observeDonation(journal, intent, fetcher, budget);
-    reading = { requestId, transactionHash, result };
-    try { return await result; }
-    finally { if (reading?.result === result) reading = undefined; }
+    let attemptSignal: RequestInit['signal'];
+    let expired = false, cancelledEarly = false;
+    const cancel = () => { cancelledEarly = !!window && performance.now() < window.expiresAt; };
+    window?.signal.addEventListener('abort', cancel, { once: true });
+    const readTransport: typeof fetch = window ? (url, init) => {
+      attemptSignal = init?.signal;
+      return fetcher(url, init);
+    } : fetcher;
+    const result: Promise<DonationObservation> = observeDonation(journal, intent, readTransport, budget).then(value => {
+      // The observer aborts its transport on either deadline, but not for negative evidence.
+      // If storage outlasted the window, there may not have been a transport yet.
+      expired = !!window && value.state === 'unresolved' && !cancelledEarly &&
+        (attemptSignal?.aborted ?? performance.now() >= window.expiresAt);
+      return value;
+    }).finally(() => {
+      window?.signal.removeEventListener('abort', cancel);
+      if (reading?.result === result) reading = undefined;
+    });
+    reading = { requestId, transactionHash, result, expired: () => expired };
+    return result;
+  }
+  async function observeOriginal(session: DonationSession, window?: DonationObservationWindow) {
+    const manualDeadline = window ? null : performance.now() + 10_000;
+    const retained = await original(session);
+    if (window && (window.signal.aborted || retained.state !== 'submission_claimed' ||
+      session.requestId !== retained.requestId || session.snapshot.transactionHash !== retained.snapshot.transactionHash)) {
+      throw new Error('d1_flow_original_mismatch');
+    }
+    const shared = currentRead(retained);
+    if (!shared) return startRead(retained, window);
+    const result = await shared.result;
+    if (manualDeadline === null || !shared.expired() || controller.signal.aborted || performance.now() >= manualDeadline) return result;
+    // Replace only the expired batch, not its automatic result or the manual deadline.
+    return currentRead(retained)?.result ?? startRead(retained, { signal: controller.signal, expiresAt: manualDeadline });
   }
   return Object.freeze({
     dispose() { controller.abort(); },
