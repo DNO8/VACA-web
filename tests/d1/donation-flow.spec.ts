@@ -233,7 +233,7 @@ test('one explicit check keeps its budget when a joined automatic batch expires'
     const held = new Promise<void>(resolve => { release = resolve; });
     const replacement = new Promise<void>(resolve => { replace = resolve; });
     const heldReplacement = new Promise<void>(resolve => { resume = resolve; });
-    let firstSignal: AbortSignal | null | undefined;
+    let firstSignal: AbortSignal | null | undefined, replacementSignal: AbortSignal | null | undefined;
     const observer = createDonationFlow({ ...context, journal: f.journal, signTransaction: async () => { throw Error('no wallet'); },
       fetcher: async (url, init) => {
         const key = String(url);
@@ -243,7 +243,7 @@ test('one explicit check keeps its budget when a joined automatic batch expires'
           firstSignal = init.signal; start(); await held;
           if (mode === 'negative') return new Response(null, { status: 404 });
         } else if (calls.length === 2 && mode === 'batch') {
-          replace(); await heldReplacement;
+          replacementSignal = init.signal; replace(); await heldReplacement;
         }
         return Response.json(replies[key]);
       } });
@@ -265,9 +265,22 @@ test('one explicit check keeps its budget when a joined automatic batch expires'
     if (mode === 'batch') {
       const startedReplacement = await Promise.race([replacement.then(() => true), manual.then(() => false)]);
       expect.soft(startedReplacement).toBe(true);
-      if (startedReplacement) laterAutomatic = observer.observe(original.session, { signal: scope.signal, expiresAt });
-      await new Promise<void>(resolve => setImmediate(resolve));
-      resume();
+      if (startedReplacement) {
+        laterAutomatic = observer.observe(original.session, { signal: scope.signal, expiresAt });
+        const shortWindow = observer.observe(original.session, { signal: scope.signal, expiresAt: performance.now() + 50 });
+        const cancelled = new AbortController();
+        const cancelledWindow = observer.observe(original.session, { signal: cancelled.signal, expiresAt });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        cancelled.abort();
+        const watchdog = new Promise<null>(resolve => setTimeout(() => resolve(null), 120));
+        expect.soft(await Promise.race([shortWindow, watchdog]), 'automatic deadline before release').toEqual(unresolved);
+        expect.soft(await Promise.race([cancelledWindow, watchdog]), 'automatic cancellation before release').toEqual(unresolved);
+        expect.soft(replacementSignal?.aborted).toBe(false);
+        expect.soft(calls).toEqual([urls[0], urls[0]]);
+        resume();
+        expect.soft(await shortWindow, 'late evidence after automatic deadline').toEqual(unresolved);
+        expect.soft(await cancelledWindow, 'late evidence after automatic cancellation').toEqual(unresolved);
+      }
     }
     const checked = await manual;
     expect.soft(checked, mode).toMatchObject(timedOut ? { state: 'observed', evidence: { payment: { transaction_hash: transactionHash, operation_id: '1234' } } } : unresolved);

@@ -71,7 +71,7 @@ export function createDonationFlow(options: DonationFlowOptions) {
     return result;
   }
   async function observeOriginal(session: DonationSession, window?: DonationObservationWindow) {
-    const manualDeadline = window ? null : performance.now() + 10_000;
+    const startedAt = performance.now();
     const retained = await original(session);
     if (window && (window.signal.aborted || retained.state !== 'submission_claimed' ||
       session.requestId !== retained.requestId || session.snapshot.transactionHash !== retained.snapshot.transactionHash)) {
@@ -79,8 +79,27 @@ export function createDonationFlow(options: DonationFlowOptions) {
     }
     const shared = currentRead(retained);
     if (!shared) return startRead(retained, window);
+    if (window) {
+      // End this caller's wait independently; the shared batch may still serve another caller.
+      const signal = AbortSignal.any([window.signal, controller.signal]);
+      const unresolved = Object.freeze({ requestId: shared.requestId, transactionHash: shared.transactionHash, state: 'unresolved' as const });
+      const remaining = window.expiresAt - performance.now();
+      if (signal.aborted || remaining <= 0) return unresolved;
+      let stop!: () => void;
+      const stopped = new Promise<DonationObservation>(resolve => { stop = () => resolve(unresolved); });
+      const timer = setTimeout(stop, remaining);
+      signal.addEventListener('abort', stop, { once: true });
+      try {
+        const result = await Promise.race([shared.result, stopped]);
+        return signal.aborted || performance.now() >= window.expiresAt ? unresolved : result;
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+      }
+    }
+    const manualDeadline = startedAt + 10_000;
     const result = await shared.result;
-    if (manualDeadline === null || !shared.expired() || controller.signal.aborted || performance.now() >= manualDeadline) return result;
+    if (!shared.expired() || controller.signal.aborted || performance.now() >= manualDeadline) return result;
     // Replace only the expired batch, not its automatic result or the manual deadline.
     return currentRead(retained)?.result ?? startRead(retained, { signal: controller.signal, expiresAt: manualDeadline });
   }
